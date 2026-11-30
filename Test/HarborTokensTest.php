@@ -9,7 +9,7 @@ use KanboardTests\units\Base;
 class HarborTokensTest extends Base
 {
     private const KIT_TOKENS = [
-        'accent', 'accent-foreground', 'border', 'destructive', 'muted', 'muted-foreground',
+        'border', 'chart-1', 'destructive', 'muted', 'muted-foreground',
         'primary', 'primary-foreground', 'radius', 'success', 'warning',
     ];
 

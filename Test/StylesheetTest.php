@@ -148,22 +148,27 @@ class StylesheetTest extends TestCase
         $this->assertMatchesRegularExpression('/display\s*:\s*none/', $this->rule('.modmenu-card[hidden]'));
     }
 
-    public function testToolbarRowsStackFullWidthOnPhones()
+    public function testToolbarControlsStackFullWidthOnPhones()
     {
         $css = file_get_contents(__DIR__.'/../Assets/css/modmenu.css');
+        $media = '/@media\s*\(\s*max-width\s*:\s*600px\s*\)\s*\{((?:[^{}]*\{[^{}]*\})+)\s*\}/';
+        $this->assertSame(1, preg_match($media, $css, $match));
         $this->assertMatchesRegularExpression(
-            '/@media\s*\(\s*max-width\s*:\s*600px\s*\)\s*\{\s*\.modmenu-toolbar__field\s*\{[^}]*flex\s*:\s*1 1 100%/',
-            $css
+            '/\.modmenu-toolbar__field\s*\{[^}]*flex\s*:\s*1 1 100%/',
+            $match[1]
+        );
+        $this->assertMatchesRegularExpression(
+            '/:where\(\.modmenu-toolbar input,\s*\.modmenu-toolbar select\)\s*\{\s*width\s*:\s*100%\s*;?\s*\}/',
+            $match[1]
         );
     }
 
-    public function testToolbarLeavesInputWidthsToTheKit(): void
+    public function testToolbarSearchHasAFullWidthFallbackTheKitCanOverride(): void
     {
-        foreach ($this->rules() as [, $selector, $body]) {
-            if (preg_match('/\.modmenu-toolbar(?:__search|\s+(?:input|select))/', $selector)) {
-                $this->assertDoesNotMatchRegularExpression('/(^|;)\s*width\s*:/', $body, trim($selector));
-            }
-        }
+        $this->assertMatchesRegularExpression(
+            '/(^|;)\s*width\s*:\s*100%\s*(;|$)/',
+            $this->rule(':where(.modmenu-toolbar__search)')
+        );
     }
 
     public function testToolbarInputsCannotOverflowThePage()
@@ -177,6 +182,13 @@ class StylesheetTest extends TestCase
         $body = $this->rule('.modmenu-category');
         $this->assertMatchesRegularExpression('/background\s*:\s*var\(--muted/', $body);
         $this->assertMatchesRegularExpression('/(^|;)\s*color\s*:\s*var\(--muted-foreground/', $body);
+    }
+
+    public function testPrivateBadgeUsesBlueInBothHarborThemes(): void
+    {
+        $body = $this->rule('.modmenu-badge--private');
+        $this->assertMatchesRegularExpression('/background\s*:\s*var\(--chart-1,\s*#2a78d6\)/', $body);
+        $this->assertMatchesRegularExpression('/(^|;)\s*color\s*:\s*black\s*;/', $body);
     }
 
     public function testVisuallyHiddenLabelsStayReadable()

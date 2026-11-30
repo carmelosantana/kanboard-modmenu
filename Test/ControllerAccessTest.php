@@ -5,6 +5,9 @@ require_once 'tests/units/Base.php';
 use KanboardTests\units\Base;
 use Kanboard\Plugin\ModMenu\Controller\ModMenuController;
 use Kanboard\Core\Controller\AccessForbiddenException;
+use Kanboard\Core\Http\Request;
+use Kanboard\Core\Http\Response;
+use Kanboard\Plugin\ModMenu\Model\SourceRepository;
 
 class ControllerAccessTest extends Base
 {
@@ -58,8 +61,13 @@ class ControllerAccessTest extends Base
 
     /** @dataProvider privateActions */
     #[\PHPUnit\Framework\Attributes\DataProvider('privateActions')]
-    public function testPrivateSourceActionsForbiddenForNonAdmin(string $action)
+    public function testPrivateSourceActionsForbiddenForNonAdmin(string $action, array $params = [])
     {
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET'], $params);
+        $response = $this->createMock(Response::class);
+        $response->expects($this->never())->method('html');
+        $this->container['response'] = $response;
+
         $this->expectException(AccessForbiddenException::class);
         $this->nonAdminController()->$action();
     }
@@ -67,6 +75,9 @@ class ControllerAccessTest extends Base
     public static function privateActions(): array
     {
         $actions = ['addPrivateSource', 'removePrivateSource', 'adopt', 'unbind', 'dismiss', 'resetPrivateState'];
-        return array_combine($actions, array_map(static fn ($a) => [$a], $actions));
+        return array_combine($actions, array_map(static fn ($a) => [$a], $actions)) + [
+            // A configured URL reaches the modal if the admin guard is missing.
+            'confirmRemoveSource' => ['confirmRemoveSource', ['url' => SourceRepository::DEFAULT_SOURCE]],
+        ];
     }
 }

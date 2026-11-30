@@ -57,11 +57,15 @@
 .modmenu-toolbar__field--search { flex: 1 1 16rem; }
 .modmenu-toolbar__field label { font-size: 0.75rem; opacity: 0.85; margin: 0; }
 .modmenu-toolbar input, .modmenu-toolbar select { box-sizing: border-box; max-width: 100%; margin: 0; }
+/* Core fallback widths yield to Harbor's data-width rules. */
+:where(.modmenu-toolbar__search) { width: 100%; }
 .modmenu-toolbar__count { flex: 1 0 100%; margin: 0; font-size: 0.8125rem; opacity: 0.85; }
 .modmenu-empty { padding: 0.75rem 1rem; border: 1px dashed var(--border, #ddd); border-radius: var(--radius, 4px); }
 .modmenu-category { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 999px; font-size: 0.75rem; background: var(--muted, #eee); color: var(--muted-foreground, #333); }
 .modmenu-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 @media (max-width: 600px) {
     .modmenu-toolbar__field { flex: 1 1 100%; }
+    :where(.modmenu-toolbar input, .modmenu-toolbar select) { width: 100%; }
 }
-.modmenu-badge--private { background: var(--accent, #6d28d9); color: var(--accent-foreground, #fff); }
+/* Harbor's chart-1 stays blue and readable with black text in both modes. */
+.modmenu-badge--private { background: var(--chart-1, #2a78d6); color: black; }
