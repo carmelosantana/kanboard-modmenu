@@ -799,6 +799,40 @@ class ControllerFlowTest extends Base
         $this->assertSame([], $this->redirects);
     }
 
+    public function testCatalogListedEnableAcceptsTheDigestRenderedByItsConflictPrompt()
+    {
+        $manager = $this->migrationFixture('Harbor', [
+            'version' => '2.0.0',
+            'replaces' => ['ShadcnTheme'],
+        ]);
+        $catalog = ['Harbor' => [
+            'name' => 'Harbor',
+            'download' => 'https://example.com/harbor.zip',
+            'sha256' => str_repeat('a', 64),
+            'source_id' => str_repeat('b', 64),
+            'replaces' => ['ShadcnTheme'],
+        ]];
+        $this->post(['name' => 'Harbor']);
+
+        $this->controller($manager, $catalog)->enable();
+
+        $this->assertCount(1, $this->bodies);
+        $digest = $this->migrationDigestFrom($this->bodies[0]);
+        $this->post([
+            'name' => 'Harbor',
+            'action' => 'enable',
+            'decision' => 'confirm',
+            'plan_digest' => $digest,
+        ]);
+
+        $this->controller($manager, $catalog)->resolveConflict();
+
+        $this->assertSame(['success' => 'Disabled ShadcnTheme. Plugin enabled.'], $this->flashes);
+        $installed = array_column($manager->listInstalled(), 'status', 'name');
+        $this->assertSame('active', $installed['Harbor']);
+        $this->assertSame('disabled', $installed['ShadcnTheme']);
+    }
+
     public function testResolveConflictConfirmDisablesThenEnables()
     {
         $m = $this->manager();

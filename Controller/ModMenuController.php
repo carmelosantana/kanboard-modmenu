@@ -562,11 +562,10 @@ class ModMenuController extends BaseController
         $name    = $this->postValue('name');
         $action  = $this->postValue('action') === 'install' ? 'install' : 'enable';
         $manager = $this->manager();
-        $catalog = [];
+        $result = $this->catalogResult();
+        $catalog = $result['plugins'];
         $guard = null;
         if ($action === 'install') {
-            $result = $this->catalogResult();
-            $catalog = $result['plugins'];
             $guard = new MutationGuard($this->container, $result);
             if ($this->refuseMisspelled($catalog, $name)) {
                 return;
@@ -982,8 +981,8 @@ class ModMenuController extends BaseController
      *
      * ModMenu's mutating actions submit their values as POST form fields, not
      * GET parameters. After an explicit checkCSRFForm(), use the raw POST value
-     * so Request::getValues() does not validate the same one-time token again.
-     * Otherwise getValues() validates and filters the body before it is cached.
+     * to avoid redundantly validating the stateless HMAC token. Otherwise
+     * getValues() validates and filters the body before it is cached.
      * Values are already URL-decoded by PHP — applying urldecode() would
      * double-decode a literal '%' (e.g. '%20' in a release-asset filename).
      *
