@@ -564,16 +564,15 @@ class ModMenuController extends BaseController
         $manager = $this->manager();
         $result = $this->catalogResult();
         $catalog = $result['plugins'];
-        $guard = null;
+        $guard = new MutationGuard($this->container, $result);
         if ($action === 'install') {
-            $guard = new MutationGuard($this->container, $result);
             if ($this->refuseMisspelled($catalog, $name)) {
                 return;
             }
         }
         $entry    = self::catalogEntry($catalog, $name);
-        $declared = $entry['conflicts'] ?? [];
-        $replaces = $entry['replaces'] ?? [];
+        $declared = $action === 'install' ? ($entry['conflicts'] ?? []) : [];
+        $replaces = $action === 'install' ? ($entry['replaces'] ?? []) : [];
 
         if ($this->postValue('decision') !== 'confirm') {
             $conflicts = $manager->activeConflicts($name, $declared, $replaces);

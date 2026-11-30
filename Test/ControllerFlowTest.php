@@ -833,6 +833,84 @@ class ControllerFlowTest extends Base
         $this->assertSame('disabled', $installed['ShadcnTheme']);
     }
 
+    public function testEnableConflictConfirmationUsesThePrivateSourcesSnapshot(): void
+    {
+        $manager = $this->migrationFixture('Harbor', [
+            'version' => '2.0.0',
+            'replaces' => ['ShadcnTheme'],
+        ]);
+        $stateDir = $this->migrationFixtureRoot . '/private';
+        $this->container['modMenuPrivateStateDir'] = $stateDir;
+        $snapshot = (new PrivateState($this->container))->reset();
+        $catalog = ['Harbor' => [
+            'name' => 'Harbor',
+            'download' => 'https://example.com/harbor.zip',
+        ]];
+        $result = [
+            'snapshot' => ['epoch' => $snapshot['epoch'], 'generation' => $snapshot['generation']],
+        ];
+        $this->post(['name' => 'Harbor']);
+        $prompt = $this->controller($manager, $catalog);
+        $prompt->fakeResult = $result;
+
+        $prompt->enable();
+
+        $digest = $this->migrationDigestFrom($this->bodies[0]);
+        $this->post([
+            'name' => 'Harbor',
+            'action' => 'enable',
+            'decision' => 'confirm',
+            'plan_digest' => $digest,
+        ]);
+        $confirm = $this->controller($manager, $catalog);
+        $confirm->fakeResult = $result;
+
+        $confirm->resolveConflict();
+
+        $this->assertSame(['success' => 'Disabled ShadcnTheme. Plugin enabled.'], $this->flashes);
+        $installed = array_column($manager->listInstalled(), 'status', 'name');
+        $this->assertSame('active', $installed['Harbor']);
+        $this->assertSame('disabled', $installed['ShadcnTheme']);
+    }
+
+    public function testEnableConfirmationDisablesOnlyConflictsShownByThePrompt(): void
+    {
+        $manager = $this->migrationFixture('Harbor', [
+            'version' => '2.0.0',
+            'replaces' => ['ShadcnTheme'],
+        ]);
+        $root = $this->migrationFixtureRoot;
+        mkdir($root . '/active/CatalogOnly');
+        file_put_contents($root . '/active/CatalogOnly/Plugin.php', "<?php\nnamespace Kanboard\\Plugin\\CatalogOnly;\n");
+        file_put_contents($root . '/active/CatalogOnly/plugin.json', '{"version":"1.0.0"}');
+        $catalog = ['Harbor' => [
+            'name' => 'Harbor',
+            'download' => 'https://example.com/harbor.zip',
+            'conflicts' => ['CatalogOnly'],
+        ]];
+        $this->post(['name' => 'Harbor']);
+
+        $this->controller($manager, $catalog)->enable();
+
+        $this->assertStringContainsString('Harbor conflicts with ShadcnTheme', $this->bodies[0]);
+        $this->assertStringNotContainsString('CatalogOnly', $this->bodies[0]);
+        $digest = $this->migrationDigestFrom($this->bodies[0]);
+        $this->post([
+            'name' => 'Harbor',
+            'action' => 'enable',
+            'decision' => 'confirm',
+            'plan_digest' => $digest,
+        ]);
+
+        $this->controller($manager, $catalog)->resolveConflict();
+
+        $this->assertSame(['success' => 'Disabled ShadcnTheme. Plugin enabled.'], $this->flashes);
+        $installed = array_column($manager->listInstalled(), 'status', 'name');
+        $this->assertSame('active', $installed['Harbor']);
+        $this->assertSame('disabled', $installed['ShadcnTheme']);
+        $this->assertSame('active', $installed['CatalogOnly']);
+    }
+
     public function testResolveConflictConfirmDisablesThenEnables()
     {
         $m = $this->manager();
