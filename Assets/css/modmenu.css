@@ -1,10 +1,11 @@
-/* ModMenu — admin plugin-manager styles. CSP allows inline style; external is cleaner. */
+/* ModMenu — admin plugin-manager styles. Harbor tokens retain core-compatible fallbacks. */
 .modmenu-tabs { list-style: none; margin: 0 0 1rem; padding: 0; display: flex; gap: 0.5rem; border-bottom: 1px solid var(--border, #ddd); }
 .modmenu-tabs li a { display: inline-block; padding: 0.5rem 0.75rem; text-decoration: none; }
 .modmenu-tabs li a.active { font-weight: 600; border-bottom: 2px solid var(--primary, #4a6fa5); }
 .modmenu-sources { list-style: none; margin: 0 0 1rem; padding: 0; }
 .modmenu-card { border: 1px solid var(--border, #ddd); border-radius: var(--radius, 4px); padding: 0.75rem 1rem; margin-bottom: 0.75rem; }
 .modmenu-sources .modmenu-card ul { list-style: disc outside; margin: 0.25rem 0 0.5rem; padding-left: 1.5rem; }
+.modmenu-card[hidden] { display: none; }
 .modmenu-card__status { font-size: 0.8125rem; opacity: 0.85; }
 .modmenu-badge { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 999px; font-size: 0.75rem; }
 .modmenu-badge--update { background: var(--primary, #4a6fa5); color: var(--primary-foreground, #fff); }
@@ -14,6 +15,11 @@
 .modmenu-shot-link { display: block; flex: 0 0 220px; max-width: 100%; line-height: 0; }
 .modmenu-shot { display: block; width: 100%; height: auto; aspect-ratio: 16 / 10; object-fit: cover; object-position: top left; border: 1px solid var(--border, #ddd); border-radius: var(--radius, 4px); }
 .modmenu-shot-link:hover .modmenu-shot, .modmenu-shot-link:focus .modmenu-shot { border-color: var(--primary, #4a6fa5); }
+.modmenu-inline-form { display: inline; }
+.modmenu-actions { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 0.5rem; }
+.modmenu-actions form { margin: 0; }
+.modmenu-settings code { overflow-wrap: anywhere; }
+.modmenu-settings .modmenu-inline-actions[data-part="actions"] { display: inline; }
 .modmenu-conflict-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
 .modmenu-card__alerts { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
 .modmenu-card__alerts .modmenu-deps { margin: 0; }
@@ -23,7 +29,7 @@
 .modmenu-updates__list { list-style: none; margin: 0.5rem 0 0; padding: 0; columns: 2 16rem; column-gap: 2rem; }
 .modmenu-updates__list li { display: flex; justify-content: space-between; gap: 1rem; padding: 4px 0; border-bottom: 1px solid var(--border, #eee); font-size: 13px; break-inside: avoid; }
 .modmenu-updates__version { font-variant-numeric: tabular-nums; opacity: 0.85; white-space: nowrap; }
-.modmenu-banner { border: 1px solid var(--border, #f0c040); background: var(--muted, #fff8e1); padding: 0.75rem 1rem; border-radius: var(--radius, 4px); margin-bottom: 1rem; }
+.modmenu-banner { border: 1px solid color-mix(in srgb, var(--warning, #d97706) 35%, transparent); background: color-mix(in srgb, var(--warning, #d97706) 10%, transparent); padding: 0.75rem 1rem; border-radius: var(--radius, 4px); margin-bottom: 1rem; }
 .modmenu-deps { margin: 8px 0; display: flex; flex-direction: column; gap: 6px; }
 .modmenu-dep { font-size: 13px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 /* Callouts: tinted fill, tinted edge, 3px accent, coloured icon; text keeps the theme foreground (light and dark). */
@@ -31,14 +37,14 @@
 .modmenu-callout > .fa { flex: none; margin-top: 0.2em; }
 .modmenu-callout > span { flex: 1 1 12rem; min-width: 0; }
 .modmenu-callout__label { font-weight: 600; }
-.modmenu-dep--required { background: rgba(220, 38, 38, 0.10); border: 1px solid rgba(220, 38, 38, 0.35); border-left: 3px solid #dc2626; color: inherit; }
-.modmenu-dep--required > .fa { color: #dc2626; }
-.modmenu-dep--conflict { background: rgba(217, 119, 6, 0.10); border: 1px solid rgba(217, 119, 6, 0.35); border-left: 3px solid #d97706; color: inherit; }
-.modmenu-dep--conflict > .fa { color: #d97706; }
-.modmenu-dep--outdated { background: rgba(217, 119, 6, 0.10); border: 1px solid rgba(217, 119, 6, 0.35); border-left: 3px solid #d97706; color: inherit; }
-.modmenu-dep--outdated > .fa { color: #d97706; }
-.modmenu-dep--met { background: rgba(22, 163, 74, 0.10); border: 1px solid rgba(22, 163, 74, 0.35); border-left: 3px solid #16a34a; color: inherit; }
-.modmenu-dep--met > .fa { color: #16a34a; }
+.modmenu-dep--required { background: color-mix(in srgb, var(--destructive, #dc2626) 10%, transparent); border: 1px solid color-mix(in srgb, var(--destructive, #dc2626) 35%, transparent); border-left: 3px solid var(--destructive, #dc2626); color: inherit; }
+.modmenu-dep--required > .fa { color: var(--destructive, #dc2626); }
+.modmenu-dep--conflict { background: color-mix(in srgb, var(--warning, #d97706) 10%, transparent); border: 1px solid color-mix(in srgb, var(--warning, #d97706) 35%, transparent); border-left: 3px solid var(--warning, #d97706); color: inherit; }
+.modmenu-dep--conflict > .fa { color: var(--warning, #d97706); }
+.modmenu-dep--outdated { background: color-mix(in srgb, var(--warning, #d97706) 10%, transparent); border: 1px solid color-mix(in srgb, var(--warning, #d97706) 35%, transparent); border-left: 3px solid var(--warning, #d97706); color: inherit; }
+.modmenu-dep--outdated > .fa { color: var(--warning, #d97706); }
+.modmenu-dep--met { background: color-mix(in srgb, var(--success, #16a34a) 10%, transparent); border: 1px solid color-mix(in srgb, var(--success, #16a34a) 35%, transparent); border-left: 3px solid var(--success, #16a34a); color: inherit; }
+.modmenu-dep--met > .fa { color: var(--success, #16a34a); }
 .modmenu-dep--deprecated { background: var(--muted, #eee); border: 1px solid var(--border, #ddd); border-left: 3px solid var(--primary, #4a6fa5); color: inherit; }
 .modmenu-dep--deprecated > .fa { color: var(--primary, #4a6fa5); }
 .modmenu-dep--recommended { color: color-mix(in srgb, currentColor 72%, transparent); }
@@ -47,16 +53,15 @@
 .modmenu-toolbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.5rem 0.75rem; margin: 0 0 0.75rem; }
 .modmenu-toolbar[hidden] { display: none; }
 .modmenu-toolbar__field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.modmenu-settings .modmenu-toolbar__field[data-slot="setting"] { display: flex; padding: 0; }
 .modmenu-toolbar__field--search { flex: 1 1 16rem; }
 .modmenu-toolbar__field label { font-size: 0.75rem; opacity: 0.85; margin: 0; }
 .modmenu-toolbar input, .modmenu-toolbar select { box-sizing: border-box; max-width: 100%; margin: 0; }
-.modmenu-toolbar__search { width: 100%; }
 .modmenu-toolbar__count { flex: 1 0 100%; margin: 0; font-size: 0.8125rem; opacity: 0.85; }
 .modmenu-empty { padding: 0.75rem 1rem; border: 1px dashed var(--border, #ddd); border-radius: var(--radius, 4px); }
 .modmenu-category { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 999px; font-size: 0.75rem; background: var(--muted, #eee); color: var(--muted-foreground, #333); }
 .modmenu-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 @media (max-width: 600px) {
     .modmenu-toolbar__field { flex: 1 1 100%; }
-    .modmenu-toolbar input, .modmenu-toolbar select { width: 100%; }
 }
-.modmenu-badge--private { background: #6d28d9; color: #fff; }
+.modmenu-badge--private { background: var(--accent, #6d28d9); color: var(--accent-foreground, #fff); }

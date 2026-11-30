@@ -54,8 +54,9 @@ class Plugin extends Base
     {
         $this->hook->on('template:config:sidebar', ['template' => 'ModMenu:config/sidebar']);
 
-        $this->hook->on('template:layout:css', ['template' => 'plugins/ModMenu/Assets/css/modmenu.css']);
-        $this->hook->on('template:layout:js', ['template' => 'plugins/ModMenu/Assets/js/modmenu.js']);
+        $this->hook->on('kit:modules', static fn ($controller, $plugin) =>
+            self::isModMenuController($controller, $plugin) ? ['settings'] : []
+        );
 
         $this->route->addRoute('config/modmenu', 'ModMenuController', 'show', 'ModMenu');
         $this->route->addRoute('config/modmenu/directory', 'ModMenuController', 'directory', 'ModMenu');
@@ -81,6 +82,32 @@ class Plugin extends Base
         $this->route->addRoute('config/modmenu/plugin/update-all', 'ModMenuController', 'updateAll', 'ModMenu');
         $this->route->addRoute('config/modmenu/plugin/conflict', 'ModMenuController', 'resolveConflict', 'ModMenu');
         $this->route->addRoute('config/modmenu/upload', 'UploadController', 'upload', 'ModMenu');
+
+        if ($this->isModMenuRequest()) {
+            $this->hook->on('template:layout:css', ['template' => 'plugins/ModMenu/Assets/css/modmenu.css']);
+            $this->hook->on('template:layout:js', ['template' => 'plugins/ModMenu/Assets/js/modmenu.js']);
+        }
+    }
+
+    private static function isModMenuController(mixed $controller, mixed $plugin): bool
+    {
+        return $plugin === 'ModMenu' && in_array($controller, ['ModMenuController', 'UploadController'], true);
+    }
+
+    private function isModMenuRequest(): bool
+    {
+        $controller = $this->request->getStringParam('controller');
+        $plugin = $this->request->getStringParam('plugin');
+        if ($controller === '') {
+            $path = $this->router->getPath();
+            if ($path !== 'config/modmenu' && ! str_starts_with($path, 'config/modmenu/')) {
+                return false;
+            }
+            // Only our static paths need resolving before the router dispatches.
+            ['controller' => $controller, 'plugin' => $plugin] = $this->route->findRoute($path);
+        }
+
+        return self::isModMenuController($controller, $plugin);
     }
 
     public function getPluginName(): string

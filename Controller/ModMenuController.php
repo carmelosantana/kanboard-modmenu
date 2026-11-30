@@ -548,7 +548,7 @@ class ModMenuController extends BaseController
     public function uninstall()
     {
         $this->requireAdmin();
-        $this->checkCSRFForm();
+        $this->checkRemovalConfirmation();
         $this->runAndFlash(fn (PluginManager $m) => $m->uninstall($this->postValue('name')), t('Plugin removed.'));
         $this->backToInstalled();
     }

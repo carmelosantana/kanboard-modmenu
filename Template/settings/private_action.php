@@ -1,4 +1,4 @@
-<form method="post" class="modmenu-action" style="display:inline"
+<form method="post" class="modmenu-action modmenu-inline-form"
       action="<?= $this->url->href('ModMenuController', $action, ['plugin' => 'ModMenu']) ?>">
     <?= $this->form->csrf() ?>
     <input type="hidden" name="name" value="<?= $this->text->e($name) ?>">

@@ -105,7 +105,7 @@ class BrowseToolbarTemplateTest extends Base
     {
         $html = $this->sample();
         $this->assertMatchesRegularExpression(
-            '#<div class="modmenu-card" data-title="Pulse" data-name="Pulse" data-search="pulse pulse activity heatmap carmelo santana reporting" data-category="Reporting" data-author="Carmelo Santana" data-added="2026-11-18" data-updated="2026-11-19">#',
+            '#<div class="modmenu-card" data-part="record" data-title="Pulse" data-name="Pulse" data-search="pulse pulse activity heatmap carmelo santana reporting" data-category="Reporting" data-author="Carmelo Santana" data-added="2026-11-18" data-updated="2026-11-19">#',
             $html
         );
         // Title falls back to name; missing fields render empty.

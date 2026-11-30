@@ -157,6 +157,15 @@ class ControllerFlowTest extends Base
         }
         $this->assertSame([$url], $repository->getSources());
 
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET'], [], [
+            'url' => $url, 'confirmed' => '1', 'csrf_token' => 'good',
+        ]);
+        try {
+            $this->controller($this->manager())->removeSource();
+        } catch (AccessForbiddenException) {
+        }
+        $this->assertSame([$url], $repository->getSources());
+
         $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET'], ['url' => $url]);
         $this->controller($this->manager())->confirmRemoveSource();
         $this->assertStringContainsString('method="post"', $this->bodies[0]);
@@ -167,6 +176,40 @@ class ControllerFlowTest extends Base
         $this->post(['url' => $url, 'confirmed' => '1']);
         $this->controller($this->manager())->removeSource();
         $this->assertSame([], $repository->getSources());
+    }
+
+    public function testUninstallRefusesWithoutConfirmation(): void
+    {
+        $manager = $this->migrationFixture();
+        $this->container['modMenuPrivateStateDir'] = $this->migrationFixtureRoot.'/state';
+        $file = $this->migrationFixtureRoot.'/active/ShadcnTheme/Plugin.php';
+        $values = ['name' => 'ShadcnTheme'];
+        $this->post($values);
+        try {
+            $this->controller($manager)->uninstall();
+        } catch (AccessForbiddenException) {
+        }
+        $this->assertFileExists($file);
+
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET'], [], $values + [
+            'confirmed' => '1', 'csrf_token' => 'good',
+        ]);
+        try {
+            $this->controller($manager)->uninstall();
+        } catch (AccessForbiddenException) {
+        }
+        $this->assertFileExists($file);
+
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET'], $values);
+        $this->controller($manager)->confirm();
+        $this->assertStringContainsString('action=uninstall', $this->bodies[0]);
+        $this->assertStringContainsString('method="post"', $this->bodies[0]);
+        $this->assertStringContainsString('name="csrf_token"', $this->bodies[0]);
+        $this->assertStringContainsString('name="confirmed" value="1"', $this->bodies[0]);
+
+        $this->post($values + ['confirmed' => '1']);
+        $this->controller($manager)->uninstall();
+        $this->assertFileDoesNotExist($file);
     }
 
     public function tearDown(): void

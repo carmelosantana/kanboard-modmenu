@@ -86,10 +86,10 @@ class StylesheetTest extends TestCase
     public function testMetCalloutIsGreen()
     {
         $body = $this->calloutRule('modmenu-dep--met');
-        $this->assertMatchesRegularExpression('/background\s*:\s*rgba\(\s*22,\s*163,\s*74,\s*0?\.10?\s*\)/', $body);
-        $this->assertMatchesRegularExpression('/border\s*:\s*1px solid rgba\(\s*22,\s*163,\s*74,\s*0?\.35\s*\)/', $body);
-        $this->assertMatchesRegularExpression('/border-left\s*:\s*3px solid #16a34a/', $body);
-        $this->assertMatchesRegularExpression('/color\s*:\s*#16a34a/', $this->iconRule('modmenu-dep--met'));
+        $this->assertMatchesRegularExpression('/background\s*:\s*color-mix\(in srgb, var\(--success,[^)]+\) 10%, transparent\)/', $body);
+        $this->assertMatchesRegularExpression('/border\s*:\s*1px solid color-mix\(in srgb, var\(--success,[^)]+\) 35%, transparent\)/', $body);
+        $this->assertMatchesRegularExpression('/border-left\s*:\s*3px solid var\(--success,/', $body);
+        $this->assertMatchesRegularExpression('/color\s*:\s*var\(--success,/', $this->iconRule('modmenu-dep--met'));
     }
 
     public function testOutdatedCalloutReusesTheConflictAmber()
@@ -143,13 +143,27 @@ class StylesheetTest extends TestCase
         $this->assertMatchesRegularExpression('/display\s*:\s*none/', $this->rule('.modmenu-toolbar[hidden]'));
     }
 
-    public function testToolbarControlsStackFullWidthOnPhones()
+    public function testHiddenCardsStayHiddenDespiteHarborRecordLayout(): void
+    {
+        $this->assertMatchesRegularExpression('/display\s*:\s*none/', $this->rule('.modmenu-card[hidden]'));
+    }
+
+    public function testToolbarRowsStackFullWidthOnPhones()
     {
         $css = file_get_contents(__DIR__.'/../Assets/css/modmenu.css');
-        $this->assertMatchesRegularExpression('/@media\s*\(\s*max-width\s*:\s*600px\s*\)\s*\{(.*?)\}\s*\}/s', $css);
-        preg_match('/@media\s*\(\s*max-width\s*:\s*600px\s*\)\s*\{(.*?\})\s*\}/s', $css, $m);
-        $this->assertMatchesRegularExpression('/\.modmenu-toolbar__field[^{]*\{[^}]*(flex\s*:\s*1 1 100%|width\s*:\s*100%)/', $m[1]);
-        $this->assertMatchesRegularExpression('/\.modmenu-toolbar[^{]*(input|select)[^{]*\{[^}]*width\s*:\s*100%/', $m[1]);
+        $this->assertMatchesRegularExpression(
+            '/@media\s*\(\s*max-width\s*:\s*600px\s*\)\s*\{\s*\.modmenu-toolbar__field\s*\{[^}]*flex\s*:\s*1 1 100%/',
+            $css
+        );
+    }
+
+    public function testToolbarLeavesInputWidthsToTheKit(): void
+    {
+        foreach ($this->rules() as [, $selector, $body]) {
+            if (preg_match('/\.modmenu-toolbar(?:__search|\s+(?:input|select))/', $selector)) {
+                $this->assertDoesNotMatchRegularExpression('/(^|;)\s*width\s*:/', $body, trim($selector));
+            }
+        }
     }
 
     public function testToolbarInputsCannotOverflowThePage()

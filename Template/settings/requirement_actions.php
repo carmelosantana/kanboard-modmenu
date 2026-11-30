@@ -8,14 +8,14 @@ $needsUpdate = ($dep['action'] ?? '') === 'update'
     || (! empty($min) && $installed !== null && $installed !== '' && version_compare((string) $installed, (string) $min, '<'));
 ?>
 <?php if ($dep['status'] === 'disabled' && ! $needsUpdate): ?>
-    <form method="post" style="display:inline"
+    <form method="post" class="modmenu-inline-form"
           action="<?= $this->url->href('ModMenuController', 'enable', ['plugin' => 'ModMenu']) ?>">
         <?= $this->form->csrf() ?>
         <input type="hidden" name="name" value="<?= $this->text->e($dep['plugin']) ?>">
         <button type="submit" class="btn btn-blue"><?= t('Enable %s', $this->text->e($dep['plugin'])) ?></button>
     </form>
 <?php elseif ($dep['status'] === 'missing'): ?>
-    <form method="post" style="display:inline"
+    <form method="post" class="modmenu-inline-form"
           action="<?= $this->url->href('ModMenuController', 'install', ['plugin' => 'ModMenu']) ?>">
         <?= $this->form->csrf() ?>
         <input type="hidden" name="name" value="<?= $this->text->e($dep['plugin']) ?>">

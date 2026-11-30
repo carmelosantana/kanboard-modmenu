@@ -478,7 +478,7 @@ class PrivateSourcesFlowTest extends Base
         $this->seed('Secret', '1.0.0');
         $this->damage();
 
-        $this->call('uninstall', ['name' => 'Secret']);
+        $this->call('uninstall', ['name' => 'Secret', 'confirmed' => '1']);
         $this->call('unbind', ['name' => 'Secret']);
 
         $damaged = e("ModMenu's private source state is damaged");

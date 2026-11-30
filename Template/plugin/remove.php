@@ -13,6 +13,7 @@
         </p>
         <form method="post" action="<?= $this->url->href('ModMenuController', 'uninstall', ['plugin' => 'ModMenu']) ?>" class="modmenu-action">
             <?= $this->form->csrf() ?>
+            <input type="hidden" name="confirmed" value="1">
             <input type="hidden" name="name" value="<?= $this->text->e($name) ?>">
             <div class="form-actions">
                 <button type="submit" class="btn btn-red"><?= t('Yes, remove it') ?></button>

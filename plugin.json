@@ -6,5 +6,12 @@
     "homepage": "https://github.com/carmelosantana/kanboard-modmenu",
     "license": "MIT",
     "compatible_version": ">=1.2.47",
-    "php_version": ">=8.4"
+    "php_version": ">=8.4",
+    "recommends": [
+        {
+            "plugin": "Harbor",
+            "min_version": "2.3.0",
+            "reason": "Settings layouts and status colors"
+        }
+    ]
 }
