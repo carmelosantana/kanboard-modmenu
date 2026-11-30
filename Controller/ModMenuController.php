@@ -437,6 +437,12 @@ class ModMenuController extends BaseController
             throw new AccessForbiddenException();
         }
         $this->checkCSRFForm();
+        $this->csrfFormChecked = true;
+        $this->doMigrate();
+    }
+
+    private function doMigrate(): void
+    {
         $name = $this->postValue('name');
         $manager = $this->manager();
 
@@ -537,7 +543,7 @@ class ModMenuController extends BaseController
             return;
         }
         $entry = self::catalogEntry($catalog, $name);
-        if ($this->promptOnConflict($name, 'install', $entry['conflicts'] ?? [], $entry['replaces'] ?? [])) {
+        if ($this->promptOnConflict($name, 'install', $entry['conflicts'] ?? [], $entry['replaces'] ?? [], $catalog)) {
             return;
         }
         // A named install always takes its download from the catalog.
@@ -577,17 +583,44 @@ class ModMenuController extends BaseController
             return;
         }
 
+        $requires = $this->requiresFor($name, $action, $catalog, $manager);
+        $check = $manager->forwardCheck($requires, $catalog, null, $this->dependencySource($name, $action, $catalog));
+        $digest = $this->request->getRawValue('plan_digest');
+        $expectedDigest = $manager->planDigest($check['plan'], $name, $catalog);
+        if (! is_string($digest) || ! hash_equals($expectedDigest, $digest)) {
+            $this->flash->failure(t('The dependency plan changed; try again.'));
+            $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
+            return;
+        }
+        if ($check['blocked']) {
+            $this->flash->failure(t('"%s" has requirements that cannot be installed automatically. Install them manually first.', $name) . self::unresolvableNote($check['plan']));
+            $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
+            return;
+        }
+        $target = $action === 'install' ? (string) (self::catalogEntry($catalog, $name)['download'] ?? '') : '';
+        $conflictsBefore = $manager->activeConflicts($name, $declared, $replaces);
+
         try {
-            $guard?->assertCanStart();
-            $disabled = $manager->disableConflicts($name, $declared, $replaces);
+            $manager->setCatalog($catalog, $guard);
+            $disabled = $manager->resolveConflictsAndActivate($name, $action, $target, $check['plan'], $declared, $replaces);
         } catch (ModMenuException $e) {
-            $this->flash->failure($e->getMessage());
+            $stillActive = $manager->activeConflicts($name, $declared, $replaces);
+            $leftDisabled = array_values(array_diff($conflictsBefore, $stillActive));
+            $prefix = $leftDisabled === [] ? '' : t('Disabled %s.', implode(', ', $leftDisabled)) . ' ';
+            $this->flash->failure($prefix . $e->getMessage());
             $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
             return;
         }
 
         $notice = $disabled === [] ? '' : t('Disabled %s.', implode(', ', $disabled));
-        $this->forwardOrConfirm($name, $action, '', $action === 'install' ? $catalog : null, $notice, $guard);
+        $withDependencies = $check['plan'] !== [];
+        $success = $action === 'install'
+            ? ($withDependencies ? t('Plugin and its dependencies installed.') : t('Plugin installed.'))
+            : ($withDependencies ? t('Plugin and its dependencies enabled.') : t('Plugin enabled.'));
+        $warning = $manager->conflictWarning($name);
+        $message = $notice === '' ? $success : $notice . ' ' . $success;
+        $this->flash->success($warning === '' ? $message : $message . ' ' . $warning);
+        $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
     }
 
     /**
@@ -643,11 +676,15 @@ class ModMenuController extends BaseController
     public function resolve()
     {
         $this->requireAdmin();
+        $this->checkCSRFForm();
+        $this->csrfFormChecked = true;
         if ($this->request->getRawValue('action') === 'migrate') {
-            $this->runMigrate();
+            if (! $this->request->isPost()) {
+                throw new AccessForbiddenException();
+            }
+            $this->doMigrate();
             return;
         }
-        $this->checkCSRFForm();
         $name   = $this->postValue('name');
         $action = $this->postValue('action') === 'install' ? 'install' : 'enable';
 
@@ -909,17 +946,23 @@ class ModMenuController extends BaseController
      * Conflict gate for enable/install: when X conflicts with an active plugin,
      * render the confirm page instead of acting. Returns true when it rendered.
      */
-    private function promptOnConflict(string $name, string $action, array $declared = [], array $replaces = []): bool
+    private function promptOnConflict(string $name, string $action, array $declared = [], array $replaces = [], ?array $catalog = null): bool
     {
-        $conflicts = $this->manager()->activeConflicts($name, $declared, $replaces);
+        $manager = $this->manager();
+        $conflicts = $manager->activeConflicts($name, $declared, $replaces);
         if ($conflicts === []) {
             return false;
         }
+        $catalog ??= $this->catalog();
+        $requires = $this->requiresFor($name, $action, $catalog, $manager);
+        $check = $manager->forwardCheck($requires, $catalog, null, $this->dependencySource($name, $action, $catalog));
         $this->response->html($this->helper->layout->config('ModMenu:plugin/conflict', [
             'title'     => t('ModMenu'),
             'name'      => $name,
             'action'    => $action,
             'conflicts' => $conflicts,
+            'plan'      => $check['plan'],
+            'plan_digest' => $manager->planDigest($check['plan'], $name, $catalog),
         ]));
         return true;
     }
@@ -937,21 +980,22 @@ class ModMenuController extends BaseController
     /**
      * Read a value from the CSRF-validated POST body.
      *
-     * ModMenu's mutating actions submit their values as POST form fields, so
-     * they must be read via getValues() — NOT getStringParam(), which reads
-     * ONLY the GET query string and returns '' for a posted field. (Kanboard's
-     * core PluginController uses GET install links, which is why it can use
-     * getStringParam; ModMenu uses POST forms for its mutations.) checkCSRFForm()
-     * has already run and leaves the token in place, so getValues() returns the
-     * filtered POST array. The value is already URL-decoded by PHP — applying
-     * urldecode() would double-decode a literal '%' (e.g. '%20' in a
-     * release-asset filename).
+     * ModMenu's mutating actions submit their values as POST form fields, not
+     * GET parameters. After an explicit checkCSRFForm(), use the raw POST value
+     * so Request::getValues() does not validate the same one-time token again.
+     * Otherwise getValues() validates and filters the body before it is cached.
+     * Values are already URL-decoded by PHP — applying urldecode() would
+     * double-decode a literal '%' (e.g. '%20' in a release-asset filename).
      *
      * getValues() unsets csrf_token from the request as it reads, so a second
      * call returns []. Read the body once per request and reuse it.
      */
     private function postValue(string $key): string
     {
+        if ($this->csrfFormChecked) {
+            $value = $this->request->getRawValue($key);
+            return is_scalar($value) ? (string) $value : '';
+        }
         if ($this->postValues === null) {
             $this->postValues = $this->request->getValues();
         }
@@ -960,6 +1004,8 @@ class ModMenuController extends BaseController
 
     /** @var array|null */
     private $postValues;
+
+    private bool $csrfFormChecked = false;
 
     /**
      * Run a manager operation and flash the outcome. When $warnFor names a

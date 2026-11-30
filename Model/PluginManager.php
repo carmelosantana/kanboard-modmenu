@@ -489,33 +489,11 @@ class PluginManager extends Base
     private function downloadAndInstall(string $url, ?string $expectedName, bool $installDisabled, ?array &$journal = null): string
     {
         $this->guard()->assertCanStart();
-        // Found by key, then (R17) the entry's own name must equal $expectedName
-        // byte for byte: a case variant is never installed in either direction.
-        $entry = $expectedName === null ? null : $this->catalogEntry($expectedName);
-        if ($expectedName !== null) {
-            $this->assertListedAs($expectedName);
-        }
-        $private = self::privateSourceOf($entry) !== null;
-        $sha256 = null;
-        if ($entry !== null && (array_key_exists('sha256', $entry) || $private)) {
-            $sha256 = $entry['sha256'] ?? null;
-            if (! is_string($sha256) || preg_match('/\A[0-9a-f]{64}\z/i', $sha256) !== 1) {
-                throw new ModMenuException(t('The directory lists an invalid checksum for this plugin. Nothing was installed.'));
-            }
-        }
-
-        // Checked again under the plugin and catalog locks; this saves a download.
         $doc = $this->privateState()->read();
-        if ($expectedName !== null) {
-            $this->assertSourceAllowed($expectedName, $entry, $doc);
-        }
+        [$entry, $private, $sha256, $source] = $this->installPreflight($expectedName, $doc);
 
         if ($private) {
             // Auth context comes from the stored source the entry names, never from the request.
-            $source = $doc['sources'][$entry['source_id']] ?? null;
-            if ($source === null) {
-                throw new ModMenuException(e(self::PRIVATE_UNAVAILABLE));
-            }
             $tmp = $this->privateFetcher()->downloadRelease(
                 ['id' => (string) $entry['source_id'], 'url' => $source['url'], 'token_ref' => $source['token_ref']],
                 (string) $entry['download']
@@ -535,6 +513,31 @@ class PluginManager extends Base
         } finally {
             @unlink($tmp);
         }
+    }
+
+    /** Validate every catalog/source condition that can be checked before a download. */
+    private function installPreflight(?string $expectedName, array $doc): array
+    {
+        $entry = $expectedName === null ? null : $this->catalogEntry($expectedName);
+        if ($expectedName !== null) {
+            $this->assertListedAs($expectedName);
+        }
+        $private = self::privateSourceOf($entry) !== null;
+        $sha256 = null;
+        if ($entry !== null && (array_key_exists('sha256', $entry) || $private)) {
+            $sha256 = $entry['sha256'] ?? null;
+            if (! is_string($sha256) || preg_match('/\A[0-9a-f]{64}\z/i', $sha256) !== 1) {
+                throw new ModMenuException(t('The directory lists an invalid checksum for this plugin. Nothing was installed.'));
+            }
+        }
+        if ($expectedName !== null) {
+            $this->assertSourceAllowed($expectedName, $entry, $doc);
+        }
+        $source = $private ? ($doc['sources'][$entry['source_id']] ?? null) : null;
+        if ($private && $source === null) {
+            throw new ModMenuException(e(self::PRIVATE_UNAVAILABLE));
+        }
+        return [$entry, $private, $sha256, $source];
     }
 
     private function privateFetcher(): object
@@ -1337,6 +1340,65 @@ class PluginManager extends Base
             } else {
                 $this->enable($name);
             }
+        }));
+    }
+
+    /**
+     * Confirmed conflict resolution: lock the target, dependency plan and the
+     * conflicts observed by the controller before checking catalog freshness.
+     * Conflicts are derived again under those locks so a stale catalog cannot
+     * disable anything before the guarded activation starts.
+     *
+     * @return string[] names disabled
+     */
+    public function resolveConflictsAndActivate(
+        string $name,
+        string $action,
+        string $target,
+        array $plan,
+        array $declared = [],
+        array $replaces = []
+    ): array {
+        $conflicts = $this->activeConflicts($name, $declared, $replaces);
+        $locks = array_merge([$name], self::planPlugins($plan), $conflicts);
+
+        return $this->withPluginLocks($locks, fn (): array => $this->guard()->underCatalog(function (array $doc) use ($name, $action, $target, $plan, $declared, $replaces): array {
+            $conflicts = $this->activeConflicts($name, $declared, $replaces);
+            if (! $this->holdsLocks($conflicts)) {
+                throw new ModMenuException(t('Plugin conflicts changed; try again.'));
+            }
+            $this->assertPlanSources($plan, $this->dependencySource($name, $doc), $doc);
+            if ($action === 'install') {
+                $this->installPreflight($name, $doc);
+            }
+            foreach ($plan as $step) {
+                if (in_array($step['action'] ?? '', ['install', 'update'], true)) {
+                    $this->installPreflight((string) $step['plugin'], $doc);
+                }
+            }
+
+            $disabled = [];
+            try {
+                foreach ($conflicts as $other) {
+                    $this->disable($other);
+                    $disabled[] = $other;
+                }
+                $this->resolveDependencies($plan);
+                if ($action === 'install') {
+                    $this->installFromUrl($target, $name);
+                } else {
+                    $this->enable($name);
+                }
+            } catch (\Throwable $e) {
+                foreach (array_reverse($disabled) as $other) {
+                    try {
+                        $this->enable($other);
+                    } catch (\Throwable $ignored) {
+                    }
+                }
+                throw $e;
+            }
+            return $conflicts;
         }));
     }
 

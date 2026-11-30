@@ -1249,6 +1249,72 @@ class PluginManagerTest extends Base
         $this->assertDirectoryExists("{$this->active}/Bystander");
     }
 
+    public function testConflictInstallFailureReEnablesEveryDisabledConflict()
+    {
+        $this->seedPlugin($this->active, 'Rival', '1.0.0');
+        $url = 'https://x/harbor.zip';
+        $this->stubDownloads([$url => '']);
+        $this->manager->setCatalog([
+            'Harbor' => ['name' => 'Harbor', 'download' => $url, 'conflicts' => ['Rival']],
+        ]);
+
+        try {
+            $this->manager->resolveConflictsAndActivate('Harbor', 'install', $url, [], ['Rival']);
+            $this->fail('Expected the failed download to abort conflict resolution.');
+        } catch (ModMenuException $e) {
+            $this->assertSame('Unable to download the plugin archive.', $e->getMessage());
+        }
+
+        $this->assertSame('active', array_column($this->manager->listInstalled(), 'status', 'name')['Rival']);
+        $this->assertDirectoryDoesNotExist("{$this->active}/Harbor");
+    }
+
+    public function testConflictInstallPreflightFailureDoesNotDisableAConflict()
+    {
+        $this->seedPlugin($this->active, 'Rival', '1.0.0');
+        $url = 'https://x/harbor.zip';
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $downloader->expects($this->never())->method('download');
+        $this->manager->setArchiveDownloader($downloader)->setCatalog([
+            'Harbor' => ['name' => 'Harbor', 'download' => $url, 'sha256' => 'invalid'],
+        ]);
+
+        try {
+            $this->manager->resolveConflictsAndActivate('Harbor', 'install', $url, [], ['Rival']);
+            $this->fail('Expected the invalid checksum to abort conflict resolution.');
+        } catch (ModMenuException $e) {
+            $this->assertSame('The directory lists an invalid checksum for this plugin. Nothing was installed.', $e->getMessage());
+        }
+
+        $this->assertSame('active', array_column($this->manager->listInstalled(), 'status', 'name')['Rival']);
+    }
+
+    public function testConflictResolutionRefusesAConflictThatAppearsAfterLocksAreChosen()
+    {
+        $this->seedPlugin($this->active, 'Rival', '1.0.0');
+        $this->seedPlugin($this->active, 'LateRival', '1.0.0');
+        $manager = new class ($this->container) extends PluginManager {
+            private int $checks = 0;
+
+            public function activeConflicts(string $name, array $declared = [], array $replaces = []): array
+            {
+                return ++$this->checks === 1 ? ['Rival'] : ['Rival', 'LateRival'];
+            }
+        };
+        $manager->setDirectories($this->active, $this->disabled)->setCatalog([]);
+
+        try {
+            $manager->resolveConflictsAndActivate('Target', 'enable', '', []);
+            $this->fail('Expected the changed conflict set to be refused.');
+        } catch (ModMenuException $e) {
+            $this->assertSame('Plugin conflicts changed; try again.', $e->getMessage());
+        }
+
+        $statuses = array_column($manager->listInstalled(), 'status', 'name');
+        $this->assertSame('active', $statuses['Rival']);
+        $this->assertSame('active', $statuses['LateRival']);
+    }
+
     // ── concurrent installs ───────────────────────────────────────────────
 
     private function openInstallLock(string $name = 'Harbor')

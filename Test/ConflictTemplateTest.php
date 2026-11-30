@@ -99,11 +99,13 @@ class ConflictTemplateTest extends Base
     {
         $html = $this->container['template']->render('ModMenu:plugin/conflict', [
             'name' => 'BattleLobby', 'action' => 'enable', 'conflicts' => ['ShadcnTheme'],
+            'plan' => [], 'plan_digest' => str_repeat('a', 64),
         ]);
         $this->assertStringContainsString('BattleLobby conflicts with ShadcnTheme. Disable them and continue?', $html);
         $this->assertSame(2, substr_count($html, '<form method="post"'), 'one form per decision');
         $this->assertStringContainsString('<input type="hidden" name="decision" value="confirm">', $html);
         $this->assertStringContainsString('<input type="hidden" name="decision" value="cancel">', $html);
+        $this->assertSame(2, substr_count($html, 'name="plan_digest" value="' . str_repeat('a', 64) . '"'));
         $this->assertStringNotContainsString('<button type="submit" name="decision"', $html);
     }
 }

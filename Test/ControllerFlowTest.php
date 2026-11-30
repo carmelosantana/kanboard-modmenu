@@ -6,6 +6,7 @@ use KanboardTests\units\Base;
 use Kanboard\Plugin\ModMenu\Controller\ModMenuController;
 use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
 use Kanboard\Plugin\ModMenu\Model\ArchiveDownloader;
+use Kanboard\Plugin\ModMenu\Model\PrivateState;
 use Kanboard\Plugin\ModMenu\Model\PluginManager;
 use Kanboard\Core\Http\Request;
 use Kanboard\Core\Controller\AccessForbiddenException;
@@ -16,6 +17,9 @@ class FlowTestController extends ModMenuController
     public $fakeManager;
     public $fakeCatalog = [];
     public array $fakeResult = [];
+    public ?Closure $afterCatalogResult = null;
+    public bool $runMigrateCalled = false;
+    public bool $failIfRunMigrateCalled = false;
 
     protected function manager(): PluginManager
     {
@@ -25,7 +29,7 @@ class FlowTestController extends ModMenuController
     /** The fetch result of a public-only install with no private state, unless a test overrides fields. */
     protected function catalogResult(): array
     {
-        return array_replace([
+        $result = array_replace([
             'plugins' => $this->fakeCatalog,
             'errors' => [],
             'private_ok' => true,
@@ -34,6 +38,20 @@ class FlowTestController extends ModMenuController
             'quarantined' => [],
             'listed' => [],
         ], $this->fakeResult);
+        if ($this->afterCatalogResult !== null) {
+            ($this->afterCatalogResult)();
+            $this->afterCatalogResult = null;
+        }
+        return $result;
+    }
+
+    public function runMigrate()
+    {
+        $this->runMigrateCalled = true;
+        if ($this->failIfRunMigrateCalled) {
+            return;
+        }
+        return parent::runMigrate();
     }
 }
 
@@ -481,6 +499,51 @@ class ControllerFlowTest extends Base
         }
     }
 
+    /** @dataProvider missingOrInvalidCsrf */
+    public function testResolveRejectsCsrfBeforeChoosingTheMigrationBranch(?string $token): void
+    {
+        $post = ['action' => 'migrate'];
+        if ($token !== null) {
+            $post['csrf_token'] = $token;
+        }
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'POST'], [], $post);
+        $controller = $this->controller($this->manager());
+        $controller->failIfRunMigrateCalled = true;
+
+        try {
+            $controller->resolve();
+            $this->fail('Expected CSRF rejection.');
+        } catch (AccessForbiddenException $e) {
+            $this->assertFalse($controller->runMigrateCalled);
+        }
+    }
+
+    public static function missingOrInvalidCsrf(): array
+    {
+        return [
+            'missing token' => [null],
+            'invalid token' => ['bad'],
+        ];
+    }
+
+    public function testResolveMigrationChecksAValidCsrfTokenOnce()
+    {
+        $manager = $this->migrationFixture('Harbor', []);
+        $digest = $manager->migrationCheck('ShadcnTheme', 'Harbor', [])['plan_digest'];
+        $token = $this->getMockBuilder(\Kanboard\Core\Security\Token::class)
+            ->setConstructorArgs([$this->container])->onlyMethods(['validateCSRFToken'])->getMock();
+        $token->expects($this->once())->method('validateCSRFToken')->with('good')->willReturn(true);
+        $this->container['token'] = $token;
+        $this->post(['name' => 'ShadcnTheme', 'action' => 'migrate', 'plan_digest' => $digest]);
+
+        $this->controller($manager)->resolve();
+
+        $this->assertSame(
+            ['success' => 'Migrated ShadcnTheme to Harbor. ShadcnTheme stays installed but disabled.'],
+            $this->flashes
+        );
+    }
+
     public function testRunMigrateShowsUnderlyingMoveErrorAfterRollback()
     {
         $manager = $this->migrationFixture('Harbor', ['requires' => [['plugin' => 'Foundation']]]);
@@ -676,10 +739,19 @@ class ControllerFlowTest extends Base
 
     // ── Conflict prompt: enable ────────────────────────────────────────────
 
-    public function testEnableWithActiveConflictRendersPromptAndDoesNotEnable()
+    public function testEnableWithActiveConflictShowsTheDependencyPlanAndDoesNotEnable()
     {
         $m = $this->manager();
         $m->method('activeConflicts')->willReturn(['ShadcnTheme']);
+        $m->method('installedPluginsDeps')->willReturn([
+            'BattleLobby' => ['requires' => [['plugin' => 'Foundation']]],
+        ]);
+        $m->method('forwardCheck')->willReturn([
+            'satisfied' => false,
+            'blocked' => false,
+            'plan' => [['plugin' => 'Foundation', 'action' => 'enable']],
+        ]);
+        $m->method('planDigest')->willReturn(str_repeat('a', 64));
         $m->expects($this->never())->method('enable');
         $this->post(['name' => 'BattleLobby']);
 
@@ -687,6 +759,8 @@ class ControllerFlowTest extends Base
 
         $this->assertCount(1, $this->bodies);
         $this->assertStringContainsString('BattleLobby conflicts with ShadcnTheme', $this->bodies[0]);
+        $this->assertStringContainsString('Enable Foundation', $this->bodies[0]);
+        $this->assertStringContainsString('name="plan_digest" value="' . str_repeat('a', 64) . '"', $this->bodies[0]);
         $this->assertStringContainsString('resolveConflict', $this->bodies[0]);
         $this->assertSame([], $this->redirects);
     }
@@ -711,8 +785,8 @@ class ControllerFlowTest extends Base
         $m = $this->getMockBuilder(PluginManager::class)
             ->setConstructorArgs([$this->container])->onlyMethods(['listInstalled', 'enable'])->getMock();
         $m->method('listInstalled')->willReturn([
-            ['name' => 'Harbor', 'status' => 'disabled', 'version' => '2.0.0', 'conflicts' => [], 'replaces' => ['ShadcnTheme']],
-            ['name' => 'ShadcnTheme', 'status' => 'active', 'version' => '1.3.0', 'conflicts' => [], 'replaces' => []],
+            ['name' => 'Harbor', 'status' => 'disabled', 'version' => '2.0.0', 'conflicts' => [], 'replaces' => ['ShadcnTheme'], 'deprecated' => null],
+            ['name' => 'ShadcnTheme', 'status' => 'active', 'version' => '1.3.0', 'conflicts' => [], 'replaces' => [], 'deprecated' => null],
         ]);
         $m->expects($this->never())->method('enable');
         $this->post(['name' => 'Harbor']);
@@ -728,17 +802,62 @@ class ControllerFlowTest extends Base
     public function testResolveConflictConfirmDisablesThenEnables()
     {
         $m = $this->manager();
-        $m->expects($this->once())->method('disableConflicts')->with('BattleLobby', [])->willReturn(['ShadcnTheme']);
-        $m->method('installedPluginsDeps')->willReturn([]);
-        $m->method('forwardCheck')->willReturn(['satisfied' => true, 'blocked' => false, 'plan' => []]);
+        $plan = [['plugin' => 'Foundation', 'action' => 'enable']];
+        $m->method('installedPluginsDeps')->willReturn([
+            'BattleLobby' => ['requires' => [['plugin' => 'Foundation']]],
+        ]);
+        $m->method('forwardCheck')->willReturn(['satisfied' => false, 'blocked' => false, 'plan' => $plan]);
+        $m->method('planDigest')->willReturn(str_repeat('a', 64));
         $m->method('conflictWarning')->willReturn('');
-        $m->expects($this->once())->method('enable')->with('BattleLobby');
-        $this->post(['name' => 'BattleLobby', 'action' => 'enable', 'decision' => 'confirm']);
+        $m->expects($this->once())->method('resolveConflictsAndActivate')
+            ->with('BattleLobby', 'enable', '', $plan, [], [])->willReturn(['ShadcnTheme']);
+        $this->post([
+            'name' => 'BattleLobby',
+            'action' => 'enable',
+            'decision' => 'confirm',
+            'plan_digest' => str_repeat('a', 64),
+        ]);
 
         $this->controller($m)->resolveConflict();
 
         $this->assertStringContainsString('Disabled ShadcnTheme', $this->flashes['success']);
-        $this->assertStringContainsString('Plugin enabled.', $this->flashes['success']);
+        $this->assertStringContainsString('Plugin and its dependencies enabled.', $this->flashes['success']);
+    }
+
+    public function testResolveConflictRefusesAMismatchedPlanDigestBeforeAnyMutation()
+    {
+        $manager = $this->migrationFixture();
+        $root = $this->migrationFixtureRoot;
+        foreach (['active/Rival', 'disabled/Foundation'] as $folder) {
+            mkdir($root . '/' . $folder, 0755, true);
+            file_put_contents($root . '/' . $folder . '/Plugin.php', '<?php');
+            file_put_contents($root . '/' . $folder . '/plugin.json', '{"version":"1.0.0"}');
+        }
+        $catalog = [
+            'Harbor' => [
+                'name' => 'Harbor',
+                'download' => 'https://x/harbor.zip',
+                'conflicts' => ['Rival'],
+                'requires' => [['plugin' => 'Foundation']],
+            ],
+        ];
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $downloader->expects($this->never())->method('download');
+        $manager->setArchiveDownloader($downloader);
+        $this->post([
+            'name' => 'Harbor',
+            'action' => 'install',
+            'decision' => 'confirm',
+            'plan_digest' => str_repeat('b', 64),
+        ]);
+
+        $this->controller($manager, $catalog)->resolveConflict();
+
+        $this->assertSame(['failure' => 'The dependency plan changed; try again.'], $this->flashes);
+        $installed = array_column($manager->listInstalled(), 'status', 'name');
+        $this->assertSame('active', $installed['Rival']);
+        $this->assertSame('disabled', $installed['Foundation']);
+        $this->assertArrayNotHasKey('Harbor', $installed);
     }
 
     public function testResolveConflictCancelLeavesPluginInactive()
@@ -772,6 +891,8 @@ class ControllerFlowTest extends Base
         $catalog = ['Harbor' => ['download' => 'https://x/h.zip', 'conflicts' => ['BattleLobby'], 'replaces' => ['ShadcnTheme']]];
         $m = $this->manager();
         $m->expects($this->once())->method('activeConflicts')->with('Harbor', ['BattleLobby'], ['ShadcnTheme'])->willReturn(['ShadcnTheme']);
+        $m->method('forwardCheck')->willReturn(['satisfied' => true, 'blocked' => false, 'plan' => []]);
+        $m->method('planDigest')->willReturn(str_repeat('a', 64));
         $m->expects($this->never())->method('installFromUrl');
         $this->post(['name' => 'Harbor', 'archive_url' => 'https://x/h.zip']);
 
@@ -793,7 +914,7 @@ class ControllerFlowTest extends Base
             'private' => true, 'source_id' => str_repeat('a', 64), 'requires' => [['plugin' => 'Helper']],
         ]];
         $m = $this->manager();
-        foreach (['activeConflicts', 'disableConflicts', 'forwardCheck', 'resolveAndActivate', 'installFromUrl'] as $method) {
+        foreach (['activeConflicts', 'disableConflicts', 'resolveConflictsAndActivate', 'forwardCheck', 'resolveAndActivate', 'installFromUrl'] as $method) {
             $m->expects($this->never())->method($method);
         }
         $this->post(['name' => 'Secret'] + $post);
@@ -848,16 +969,120 @@ class ControllerFlowTest extends Base
     {
         $catalog = ['Harbor' => ['download' => 'https://x/h.zip', 'conflicts' => ['BattleLobby'], 'replaces' => ['ShadcnTheme']]];
         $m = $this->manager();
-        $m->expects($this->once())->method('disableConflicts')->with('Harbor', ['BattleLobby'], ['ShadcnTheme'])->willReturn(['ShadcnTheme']);
         $m->method('forwardCheck')->willReturn(['satisfied' => true, 'blocked' => false, 'plan' => []]);
-        $m->method('conflictWarning')->willReturn('');
-        $m->expects($this->once())->method('installFromUrl')->with('https://x/h.zip');
-        $this->post(['name' => 'Harbor', 'action' => 'install', 'decision' => 'confirm']);
+        $m->method('planDigest')->willReturn(str_repeat('a', 64));
+        $m->expects($this->once())->method('resolveConflictsAndActivate')
+            ->with('Harbor', 'install', 'https://x/h.zip', [], ['BattleLobby'], ['ShadcnTheme'])
+            ->willReturn(['ShadcnTheme']);
+        $this->post([
+            'name' => 'Harbor',
+            'action' => 'install',
+            'decision' => 'confirm',
+            'plan_digest' => str_repeat('a', 64),
+        ]);
 
         $this->controller($m, $catalog)->resolveConflict();
 
         $this->assertStringContainsString('Plugin installed.', $this->flashes['success']);
         $this->assertStringContainsString('directory', end($this->redirects));
+    }
+
+    public function testResolveConflictInstallAppendsAConflictDeclaredByTheInstalledPlugin()
+    {
+        $catalog = ['Harbor' => ['download' => 'https://x/h.zip']];
+        $m = $this->manager();
+        $m->method('forwardCheck')->willReturn(['satisfied' => true, 'blocked' => false, 'plan' => []]);
+        $m->method('planDigest')->willReturn(str_repeat('a', 64));
+        $m->method('resolveConflictsAndActivate')->willReturn(['OldTheme']);
+        $m->expects($this->once())->method('conflictWarning')->with('Harbor')
+            ->willReturn('Harbor conflicts with InstalledRival. Disable one.');
+        $this->post([
+            'name' => 'Harbor',
+            'action' => 'install',
+            'decision' => 'confirm',
+            'plan_digest' => str_repeat('a', 64),
+        ]);
+
+        $this->controller($m, $catalog)->resolveConflict();
+
+        $this->assertSame(
+            'Disabled OldTheme. Plugin installed. Harbor conflicts with InstalledRival. Disable one.',
+            $this->flashes['success']
+        );
+    }
+
+    public function testResolveConflictFailureNamesAConflictThatCouldNotBeReEnabled()
+    {
+        $m = $this->manager();
+        $m->method('installedPluginsDeps')->willReturn([]);
+        $m->method('forwardCheck')->willReturn(['satisfied' => true, 'blocked' => false, 'plan' => []]);
+        $m->method('planDigest')->willReturn(str_repeat('a', 64));
+        $m->method('activeConflicts')->willReturnOnConsecutiveCalls(['Rival'], []);
+        $m->method('resolveConflictsAndActivate')->willThrowException(new ModMenuException('Download failed.'));
+        $this->post([
+            'name' => 'Target',
+            'action' => 'enable',
+            'decision' => 'confirm',
+            'plan_digest' => str_repeat('a', 64),
+        ]);
+
+        $this->controller($m)->resolveConflict();
+
+        $this->assertSame(['failure' => 'Disabled Rival. Download failed.'], $this->flashes);
+    }
+
+    public function testStaleConflictConfirmationDoesNotDisableTheActivePlugin(): void
+    {
+        $manager = $this->migrationFixture();
+        $root = $this->migrationFixtureRoot;
+        mkdir($root . '/active/Rival');
+        file_put_contents($root . '/active/Rival/Plugin.php', "<?php\nnamespace Kanboard\\Plugin\\Rival;\n");
+        file_put_contents($root . '/active/Rival/plugin.json', '{"version":"1.0.0"}');
+
+        $stateDir = $root . '/private';
+        $this->container['modMenuPrivateStateDir'] = $stateDir;
+        $state = new PrivateState($this->container);
+        $snapshot = $state->reset();
+
+        $archive = $root . '/harbor.zip';
+        $zip = new ZipArchive();
+        $zip->open($archive, ZipArchive::CREATE);
+        $zip->addFromString('Harbor/Plugin.php', "<?php\nnamespace Kanboard\\Plugin\\Harbor;\n");
+        $zip->addFromString('Harbor/plugin.json', '{"version":"1.0.0"}');
+        $zip->close();
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $downloader->method('download')->willReturn($archive);
+        $manager->setArchiveDownloader($downloader);
+
+        $catalog = ['Harbor' => [
+            'name' => 'Harbor',
+            'download' => 'https://example.com/harbor.zip',
+            'conflicts' => ['Rival'],
+            'requires' => [],
+        ]];
+        $controller = $this->controller($manager, $catalog);
+        $controller->fakeResult = [
+            'snapshot' => ['epoch' => $snapshot['epoch'], 'generation' => $snapshot['generation']],
+        ];
+        $controller->afterCatalogResult = static function () use ($state): void {
+            $state->mutate(static function (array $doc): array {
+                $doc['generation']++;
+                return $doc;
+            });
+        };
+        $this->post([
+            'name' => 'Harbor',
+            'action' => 'install',
+            'decision' => 'confirm',
+            'plan_digest' => $manager->planDigest([], 'Harbor', $catalog),
+        ]);
+
+        $controller->resolveConflict();
+
+        $this->assertSame('Sources changed; try again', html_entity_decode($this->flashes['failure'] ?? ''));
+        $installed = array_column($manager->listInstalled(), 'status', 'name');
+        $this->assertSame('active', $installed['Rival']);
+        $this->assertArrayNotHasKey('Harbor', $installed);
     }
 
     // ── resolve() cannot bypass the gate ───────────────────────────────────
@@ -974,8 +1199,15 @@ class ControllerFlowTest extends Base
         foreach (['installFromUrl', 'updateAll', 'resolveAndActivate', 'migrate', 'disableConflicts', 'prepareMigration', 'enable'] as $method) {
             $m->expects($this->never())->method($method);
         }
+        if ($action === 'resolveConflict') {
+            $m->expects($this->once())->method('resolveConflictsAndActivate')
+                ->willThrowException(new ModMenuException($message));
+        } else {
+            $m->expects($this->never())->method('resolveConflictsAndActivate');
+        }
         $m->method('activeConflicts')->willReturn([]);
         $m->method('forwardCheck')->willReturn(['satisfied' => true, 'blocked' => false, 'plan' => []]);
+        $m->method('planDigest')->willReturn(str_repeat('a', 64));
         $m->method('migrationSuccessor')->willReturn('Alpha');
         $this->post($post);
         $controller = $this->controller($m, $catalog);
@@ -999,7 +1231,12 @@ class ControllerFlowTest extends Base
             $cases["resolve $why"] = ['resolve', ['name' => 'Alpha', 'action' => 'install'], $result, e($message)];
             $cases["resolve enable $why"] = ['resolve', ['name' => 'Alpha', 'action' => 'enable'], $result, e($message)];
             $cases["migrate $why"] = ['runMigrate', ['name' => 'Old', 'plan_digest' => str_repeat('a', 64)], $result, e($message)];
-            $cases["conflict install $why"] = ['resolveConflict', ['name' => 'Alpha', 'action' => 'install', 'decision' => 'confirm'], $result, e($message)];
+            $cases["conflict install $why"] = ['resolveConflict', [
+                'name' => 'Alpha',
+                'action' => 'install',
+                'decision' => 'confirm',
+                'plan_digest' => str_repeat('a', 64),
+            ], $result, e($message)];
         }
         return $cases;
     }
