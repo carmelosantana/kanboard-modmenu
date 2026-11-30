@@ -24,6 +24,7 @@ class RoutesTest extends Base
             ['config/modmenu/sources', 'ModMenuController', 'sources'],
             ['config/modmenu/source/add', 'ModMenuController', 'addSource'],
             ['config/modmenu/source/remove', 'ModMenuController', 'removeSource'],
+            ['config/modmenu/source/remove/confirm', 'ModMenuController', 'confirmRemoveSource'],
             ['config/modmenu/source/private/add', 'ModMenuController', 'addPrivateSource'],
             ['config/modmenu/source/private/remove', 'ModMenuController', 'removePrivateSource'],
             ['config/modmenu/private/adopt', 'ModMenuController', 'adopt'],

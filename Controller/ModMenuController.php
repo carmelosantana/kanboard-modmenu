@@ -236,10 +236,39 @@ class ModMenuController extends BaseController
         $this->changeSources(fn (SourceRepository $r) => $r->addSource($url), t('Source added.'));
     }
 
+    public function confirmRemoveSource()
+    {
+        $this->requireAdmin();
+        $repository = new SourceRepository($this->container);
+        $id = $this->request->getStringParam('id');
+        $url = $this->request->getStringParam('url');
+        if (! is_string($id) || ! is_string($url)) {
+            throw new AccessForbiddenException();
+        }
+
+        if ($id !== '') {
+            try {
+                $url = $repository->getPrivateSources()[$id]['url'] ?? '';
+            } catch (PrivateStateDamaged) {
+                throw new AccessForbiddenException();
+            }
+            if ($url === '') {
+                throw new AccessForbiddenException();
+            }
+        } elseif (! in_array($url, $repository->getSources(), true)) {
+            throw new AccessForbiddenException();
+        }
+
+        $this->response->html($this->template->render('ModMenu:plugin/remove_source', [
+            'id' => $id,
+            'url' => $url,
+        ]));
+    }
+
     public function removeSource()
     {
         $this->requireAdmin();
-        $this->checkCSRFForm();
+        $this->checkRemovalConfirmation();
         $url = $this->postValue('url');
         $this->changeSources(fn (SourceRepository $r) => $r->removeSource($url), t('Source removed.'));
     }
@@ -283,9 +312,17 @@ class ModMenuController extends BaseController
     public function removePrivateSource()
     {
         $this->requireAdmin();
-        $this->checkCSRFForm();
+        $this->checkRemovalConfirmation();
         $id = $this->postValue('id');
         $this->changeSources(fn (SourceRepository $r) => $r->removePrivateSource($id), t('Private source removed.'));
+    }
+
+    private function checkRemovalConfirmation(): void
+    {
+        if (! $this->request->isPost() || $this->request->getRawValue('confirmed') !== '1') {
+            throw new AccessForbiddenException();
+        }
+        $this->checkCSRFForm();
     }
 
     /** Runs a source-list change, flashes its outcome and returns to the sources page. */

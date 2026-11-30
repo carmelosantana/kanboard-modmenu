@@ -256,7 +256,7 @@ class PrivateSourcesFlowTest extends Base
     public function testFrozenSourcesPageHidesTheSourceForms(): void
     {
         $this->controller()->sources();
-        foreach (['action=addSource', 'action=removeSource', 'action=addPrivateSource'] as $form) {
+        foreach (['action=addSource', 'action=confirmRemoveSource', 'action=addPrivateSource'] as $form) {
             $this->assertStringContainsString($form, $this->bodies[0]);
         }
 
@@ -265,7 +265,7 @@ class PrivateSourcesFlowTest extends Base
         $this->controller()->sources();
 
         $this->assertStringContainsString(self::PUBLIC_URL, $this->bodies[0]);
-        foreach (['action=addSource', 'action=removeSource', 'action=addPrivateSource'] as $form) {
+        foreach (['action=addSource', 'action=confirmRemoveSource', 'action=addPrivateSource'] as $form) {
             $this->assertStringNotContainsString($form, $this->bodies[0]);
         }
     }
@@ -295,7 +295,18 @@ class PrivateSourcesFlowTest extends Base
         $this->routes[self::PRIVATE_URL] = static fn () => [500, null];
         $reads = $this->vault->reads;
 
-        $this->call('removePrivateSource', ['id' => $this->id()]);
+        $before = $this->state()->read();
+        try {
+            $this->call('removePrivateSource', ['id' => $this->id()]);
+        } catch (AccessForbiddenException) {
+        }
+        $this->assertSame($before, $this->state()->read());
+
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET'], ['id' => $this->id()]);
+        $this->controller()->confirmRemoveSource();
+        $this->assertStringContainsString('name="id" value="'.$this->id().'"', end($this->bodies));
+        $this->assertStringContainsString('name="confirmed" value="1"', end($this->bodies));
+        $this->call('removePrivateSource', ['id' => $this->id(), 'confirmed' => '1']);
 
         $this->assertSame([['success', 'Private source removed.']], array_slice($this->flashes, -1));
         $this->assertSame($reads, $this->vault->reads, 'removal needs no fetch');
@@ -315,7 +326,7 @@ class PrivateSourcesFlowTest extends Base
         $this->damage();
 
         $this->call('addSource', ['url' => 'https://other.example/plugins.json']);
-        $this->call('removeSource', ['url' => self::PUBLIC_URL]);
+        $this->call('removeSource', ['url' => self::PUBLIC_URL, 'confirmed' => '1']);
 
         $this->assertSame([
             ['failure', e("ModMenu's private source state is damaged")],
@@ -453,7 +464,7 @@ class PrivateSourcesFlowTest extends Base
         $before = $this->state()->read();
 
         $this->call('unbind', ['name' => 'Loose']);
-        $this->call('removePrivateSource', ['id' => str_repeat('f', 64)]);
+        $this->call('removePrivateSource', ['id' => str_repeat('f', 64), 'confirmed' => '1']);
 
         $this->assertSame([
             ['failure', 'Loose is not bound to a private source, so there is nothing to unbind.'],

@@ -8,6 +8,7 @@ use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
 use Kanboard\Plugin\ModMenu\Model\ArchiveDownloader;
 use Kanboard\Plugin\ModMenu\Model\PrivateState;
 use Kanboard\Plugin\ModMenu\Model\PluginManager;
+use Kanboard\Plugin\ModMenu\Model\SourceRepository;
 use Kanboard\Core\Http\Request;
 use Kanboard\Core\Controller\AccessForbiddenException;
 
@@ -134,6 +135,39 @@ class ControllerFlowTest extends Base
     }
 
     private ?string $migrationFixtureRoot = null;
+
+    public function testSourcesAddFieldRendersItsPlaceholder(): void
+    {
+        $this->controller($this->manager())->sources();
+
+        $this->assertMatchesRegularExpression('~<input\b[^>]*id="form-url"[^>]*placeholder="https://example\.com/plugins\.json"~', $this->bodies[0]);
+    }
+
+    public function testRemoveSourceRefusesWithoutConfirmation(): void
+    {
+        $this->migrationFixture();
+        $this->container['modMenuPrivateStateDir'] = $this->migrationFixtureRoot.'/state';
+        $url = SourceRepository::DEFAULT_SOURCE;
+        $repository = new SourceRepository($this->container);
+        $this->post(['url' => $url]);
+
+        try {
+            $this->controller($this->manager())->removeSource();
+        } catch (AccessForbiddenException) {
+        }
+        $this->assertSame([$url], $repository->getSources());
+
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET'], ['url' => $url]);
+        $this->controller($this->manager())->confirmRemoveSource();
+        $this->assertStringContainsString('method="post"', $this->bodies[0]);
+        $this->assertStringContainsString('name="csrf_token"', $this->bodies[0]);
+        $this->assertStringContainsString('name="confirmed" value="1"', $this->bodies[0]);
+        $this->assertStringContainsString('name="url" value="'.$url.'"', $this->bodies[0]);
+
+        $this->post(['url' => $url, 'confirmed' => '1']);
+        $this->controller($this->manager())->removeSource();
+        $this->assertSame([], $repository->getSources());
+    }
 
     public function tearDown(): void
     {
