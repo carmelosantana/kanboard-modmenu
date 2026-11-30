@@ -5,7 +5,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
-## [Unreleased]
+## 1.8.0 — 2026-11-30
 
 - Fix the Sources URL placeholder and require confirmation before removing a source (Kanboard #7646).
 - Use Harbor's settings layout and status colors on Installed, Browse, Upload and Sources. ModMenu works without Harbor.
