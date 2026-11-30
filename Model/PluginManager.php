@@ -229,7 +229,7 @@ class PluginManager extends Base
         ];
     }
 
-    public function planDigest(array $plan, string $successor, array $catalog): string
+    public function planDigest(array $plan, string $successor, array $catalog, array $conflicts = []): string
     {
         $steps = [];
         foreach ($plan as $step) {
@@ -246,6 +246,8 @@ class PluginManager extends Base
                 'source_id' => $entry['source_id'] ?? null,
             ];
         }
+        $conflicts = array_values(array_unique(array_filter($conflicts, static fn ($name) => is_string($name) && $name !== '')));
+        sort($conflicts, SORT_STRING);
         $entry = self::entryIn($catalog, $successor);
         return hash('sha256', json_encode([
             'successor' => $successor,
@@ -253,6 +255,7 @@ class PluginManager extends Base
             'sha256' => $entry['sha256'] ?? null,
             'private' => ! empty($entry['private']),
             'source_id' => $entry['source_id'] ?? null,
+            'conflicts' => $conflicts,
             'steps' => $steps,
         ], JSON_THROW_ON_ERROR));
     }
@@ -1357,15 +1360,20 @@ class PluginManager extends Base
         string $target,
         array $plan,
         array $declared = [],
-        array $replaces = []
+        array $replaces = [],
+        ?string $confirmedDigest = null
     ): array {
         $conflicts = $this->activeConflicts($name, $declared, $replaces);
         $locks = array_merge([$name], self::planPlugins($plan), $conflicts);
 
-        return $this->withPluginLocks($locks, fn (): array => $this->guard()->underCatalog(function (array $doc) use ($name, $action, $target, $plan, $declared, $replaces): array {
+        return $this->withPluginLocks($locks, fn (): array => $this->guard()->underCatalog(function (array $doc) use ($name, $action, $target, $plan, $declared, $replaces, $confirmedDigest): array {
             $conflicts = $this->activeConflicts($name, $declared, $replaces);
             if (! $this->holdsLocks($conflicts)) {
                 throw new ModMenuException(t('Plugin conflicts changed; try again.'));
+            }
+            if ($confirmedDigest !== null
+                && ! hash_equals($this->planDigest($plan, $name, $this->catalog, $conflicts), $confirmedDigest)) {
+                throw new ModMenuException(t('The dependency plan changed; try again.'));
             }
             $this->assertPlanSources($plan, $this->dependencySource($name, $doc), $doc);
             if ($action === 'install') {

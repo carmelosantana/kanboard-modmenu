@@ -6,6 +6,7 @@ use KanboardTests\units\Base;
 use Kanboard\Plugin\ModMenu\Controller\ModMenuController;
 use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
 use Kanboard\Plugin\ModMenu\Model\ArchiveDownloader;
+use Kanboard\Plugin\ModMenu\Model\GithubUrl;
 use Kanboard\Plugin\ModMenu\Model\PrivateState;
 use Kanboard\Plugin\ModMenu\Model\PluginManager;
 use Kanboard\Plugin\ModMenu\Model\SourceRepository;
@@ -842,19 +843,43 @@ class ControllerFlowTest extends Base
         $this->assertSame([], $this->redirects);
     }
 
-    public function testEnableWithoutConflictEnablesDirectly()
+    public function testEnableWithoutConflictAndWithoutPrivateStateUsesTheGuardedActivationPath()
     {
-        $m = $this->manager();
-        $m->method('activeConflicts')->willReturn([]);
-        $m->method('installedPluginsDeps')->willReturn([]);
-        $m->method('forwardCheck')->willReturn(['satisfied' => true, 'blocked' => false, 'plan' => []]);
-        $m->method('conflictWarning')->willReturn('');
-        $m->expects($this->once())->method('enable')->with('Plain');
-        $this->post(['name' => 'Plain']);
+        $manager = $this->migrationFixture(null, ['version' => '1.0.0']);
+        $stateDir = $this->migrationFixtureRoot . '/private';
+        $this->container['modMenuPrivateStateDir'] = $stateDir;
+        $this->post(['name' => 'Harbor']);
 
-        $this->controller($m)->enable();
+        $this->controller($manager)->enable();
 
         $this->assertSame('Plugin enabled.', $this->flashes['success']);
+        $this->assertSame('active', array_column($manager->listInstalled(), 'status', 'name')['Harbor']);
+        $this->assertFileDoesNotExist($stateDir . '/private-state.json');
+    }
+
+    public function testEnableWithoutConflictSucceedsWithAFreshPrivateBinding(): void
+    {
+        $manager = $this->migrationFixture(null, ['version' => '1.0.0']);
+        $this->container['modMenuPrivateStateDir'] = $this->migrationFixtureRoot . '/private';
+        $url = 'https://raw.githubusercontent.com/acme/dir/main/plugins.json';
+        (new SourceRepository($this->container))->addPrivateSource($url, 'vault://1/token', ['harbor']);
+        $sourceId = GithubUrl::source($url)['id'];
+        $state = new PrivateState($this->container);
+        $snapshot = $state->mutate(static function (array $doc) use ($sourceId): array {
+            $doc['bindings']['harbor'] = $sourceId;
+            $doc['generation']++;
+            return $doc;
+        });
+        $this->post(['name' => 'Harbor']);
+        $controller = $this->controller($manager);
+        $controller->fakeResult = [
+            'snapshot' => ['epoch' => $snapshot['epoch'], 'generation' => $snapshot['generation']],
+        ];
+
+        $controller->enable();
+
+        $this->assertSame(['success' => 'Plugin enabled.'], $this->flashes);
+        $this->assertSame('active', array_column($manager->listInstalled(), 'status', 'name')['Harbor']);
     }
 
     public function testEnableSuccessorPromptsToDisableActiveReplacedPlugin()
@@ -999,7 +1024,7 @@ class ControllerFlowTest extends Base
         $m->method('planDigest')->willReturn(str_repeat('a', 64));
         $m->method('conflictWarning')->willReturn('');
         $m->expects($this->once())->method('resolveConflictsAndActivate')
-            ->with('BattleLobby', 'enable', '', $plan, [], [])->willReturn(['ShadcnTheme']);
+            ->with('BattleLobby', 'enable', '', $plan, [], [], str_repeat('a', 64))->willReturn(['ShadcnTheme']);
         $this->post([
             'name' => 'BattleLobby',
             'action' => 'enable',
@@ -1046,6 +1071,50 @@ class ControllerFlowTest extends Base
         $installed = array_column($manager->listInstalled(), 'status', 'name');
         $this->assertSame('active', $installed['Rival']);
         $this->assertSame('disabled', $installed['Foundation']);
+        $this->assertArrayNotHasKey('Harbor', $installed);
+    }
+
+    public function testInstallConflictConfirmationRefusesWhenTheCatalogConflictSetChanged(): void
+    {
+        $manager = $this->migrationFixture();
+        $root = $this->migrationFixtureRoot;
+        foreach (['Rival', 'Replacement'] as $name) {
+            mkdir($root . '/active/' . $name);
+            file_put_contents($root . '/active/' . $name . '/Plugin.php', "<?php\nnamespace Kanboard\\Plugin\\{$name};\n");
+            file_put_contents($root . '/active/' . $name . '/plugin.json', '{"version":"1.0.0"}');
+        }
+        $firstCatalog = ['Harbor' => [
+            'name' => 'Harbor',
+            'download' => 'https://x/harbor.zip',
+            'conflicts' => ['Rival'],
+            'requires' => [],
+        ]];
+        $this->post(['name' => 'Harbor']);
+        $this->controller($manager, $firstCatalog)->install();
+        $digest = $this->migrationDigestFrom($this->bodies[0]);
+
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $downloader->method('download')->willThrowException(new ModMenuException('Download must not start.'));
+        $manager->setArchiveDownloader($downloader);
+        $changedCatalog = ['Harbor' => [
+            'name' => 'Harbor',
+            'download' => 'https://x/harbor.zip',
+            'replaces' => ['Replacement'],
+            'requires' => [],
+        ]];
+        $this->post([
+            'name' => 'Harbor',
+            'action' => 'install',
+            'decision' => 'confirm',
+            'plan_digest' => $digest,
+        ]);
+
+        $this->controller($manager, $changedCatalog)->resolveConflict();
+
+        $this->assertSame(['failure' => 'The dependency plan changed; try again.'], $this->flashes);
+        $installed = array_column($manager->listInstalled(), 'status', 'name');
+        $this->assertSame('active', $installed['Rival']);
+        $this->assertSame('active', $installed['Replacement']);
         $this->assertArrayNotHasKey('Harbor', $installed);
     }
 
@@ -1161,7 +1230,7 @@ class ControllerFlowTest extends Base
         $m->method('forwardCheck')->willReturn(['satisfied' => true, 'blocked' => false, 'plan' => []]);
         $m->method('planDigest')->willReturn(str_repeat('a', 64));
         $m->expects($this->once())->method('resolveConflictsAndActivate')
-            ->with('Harbor', 'install', 'https://x/h.zip', [], ['BattleLobby'], ['ShadcnTheme'])
+            ->with('Harbor', 'install', 'https://x/h.zip', [], ['BattleLobby'], ['ShadcnTheme'], str_repeat('a', 64))
             ->willReturn(['ShadcnTheme']);
         $this->post([
             'name' => 'Harbor',
@@ -1263,7 +1332,7 @@ class ControllerFlowTest extends Base
             'name' => 'Harbor',
             'action' => 'install',
             'decision' => 'confirm',
-            'plan_digest' => $manager->planDigest([], 'Harbor', $catalog),
+            'plan_digest' => $manager->planDigest([], 'Harbor', $catalog, ['Rival']),
         ]);
 
         $controller->resolveConflict();
@@ -1414,6 +1483,7 @@ class ControllerFlowTest extends Base
         $frozen = [['frozen' => true, 'private_ok' => false, 'snapshot' => ['epoch' => null, 'generation' => null]], "ModMenu's private source state is damaged"];
         $cases = [];
         foreach (['down' => $down, 'frozen' => $frozen] as $why => [$result, $message]) {
+            $cases["enable $why"] = ['enable', ['name' => 'Alpha'], $result, e($message)];
             $cases["install $why"] = ['install', ['name' => 'Alpha'], $result, e($message)];
             $cases["update $why"] = ['update', ['name' => 'Alpha'], $result, e($message)];
             $cases["update all $why"] = ['updateAll', [], $result, e($message)];

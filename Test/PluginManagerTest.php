@@ -774,6 +774,10 @@ class PluginManagerTest extends Base
         $this->assertSame($digest, $this->manager->planDigest($plan, 'Harbor', array_reverse($catalog, true)));
         $this->assertNotSame($digest, $this->manager->planDigest(array_reverse($plan), 'Harbor', $catalog));
         $this->assertNotSame($digest, $this->manager->planDigest($plan, 'ThemeTools', $catalog));
+        $withConflicts = $this->manager->planDigest($plan, 'Harbor', $catalog, ['Zulu', 'Alpha']);
+        $this->assertNotSame($digest, $withConflicts);
+        $this->assertSame($withConflicts, $this->manager->planDigest($plan, 'Harbor', $catalog, ['Alpha', 'Zulu']));
+        $this->assertNotSame($withConflicts, $this->manager->planDigest($plan, 'Harbor', $catalog, ['Alpha']));
     }
 
     public function testMigrationCheckBlocksInstallingOrUpdatingModMenu(): void

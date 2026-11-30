@@ -531,10 +531,15 @@ class ModMenuController extends BaseController
         $this->requireAdmin();
         $this->checkCSRFForm();
         $name = $this->postValue('name');
-        if ($this->promptOnConflict($name, 'enable')) {
+        $guarded = $this->guardedCatalogOrRefuse(false);
+        if ($guarded === null) {
             return;
         }
-        $this->forwardOrConfirm($name, 'enable', '');
+        [$catalog, $guard] = $guarded;
+        if ($this->promptOnConflict($name, 'enable', [], [], $catalog)) {
+            return;
+        }
+        $this->forwardOrConfirm($name, 'enable', '', $catalog, '', $guard);
     }
 
     public function disable()
@@ -620,9 +625,9 @@ class ModMenuController extends BaseController
 
         $requires = $this->requiresFor($name, $action, $catalog, $manager);
         $check = $manager->forwardCheck($requires, $catalog, null, $this->dependencySource($name, $action, $catalog));
+        $conflictsBefore = $manager->activeConflicts($name, $declared, $replaces);
         $digest = $this->request->getRawValue('plan_digest');
-        $expectedDigest = $manager->planDigest($check['plan'], $name, $catalog);
-        if (! is_string($digest) || ! hash_equals($expectedDigest, $digest)) {
+        if (! is_string($digest)) {
             $this->flash->failure(t('The dependency plan changed; try again.'));
             $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
             return;
@@ -633,11 +638,10 @@ class ModMenuController extends BaseController
             return;
         }
         $target = $action === 'install' ? (string) (self::catalogEntry($catalog, $name)['download'] ?? '') : '';
-        $conflictsBefore = $manager->activeConflicts($name, $declared, $replaces);
 
         try {
             $manager->setCatalog($catalog, $guard);
-            $disabled = $manager->resolveConflictsAndActivate($name, $action, $target, $check['plan'], $declared, $replaces);
+            $disabled = $manager->resolveConflictsAndActivate($name, $action, $target, $check['plan'], $declared, $replaces, $digest);
         } catch (ModMenuException $e) {
             $stillActive = $manager->activeConflicts($name, $declared, $replaces);
             $leftDisabled = array_values(array_diff($conflictsBefore, $stillActive));
@@ -939,7 +943,9 @@ class ModMenuController extends BaseController
         if ($check['satisfied']) {
             $this->runAndFlash(function (PluginManager $m) use ($name, $action, $target, $catalog, $guard) {
                 $m->setCatalog($catalog, $guard);
-                $action === 'install' ? $m->installFromUrl($target, $name) : $m->enable($name);
+                $action === 'install'
+                    ? $m->installFromUrl($target, $name)
+                    : $m->resolveAndActivate($name, $action, $target, []);
             }, $prefix . ($action === 'install' ? t('Plugin installed.') : t('Plugin enabled.')), $name);
             $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
             return;
@@ -997,7 +1003,7 @@ class ModMenuController extends BaseController
             'action'    => $action,
             'conflicts' => $conflicts,
             'plan'      => $check['plan'],
-            'plan_digest' => $manager->planDigest($check['plan'], $name, $catalog),
+            'plan_digest' => $manager->planDigest($check['plan'], $name, $catalog, $conflicts),
         ]));
         return true;
     }
