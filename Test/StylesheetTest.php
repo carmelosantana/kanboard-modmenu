@@ -197,4 +197,18 @@ class StylesheetTest extends TestCase
         $this->assertMatchesRegularExpression('/position\s*:\s*absolute/', $body);
         $this->assertMatchesRegularExpression('/clip\s*:\s*rect\(0/', $body);
     }
+
+    // Item 5 of 1.9: no card-in-card. A record inside a list is a row; the section is the one card.
+    public function testCardsInsideARecordListAreFlatRows(): void
+    {
+        $body = $this->rule('[data-slot="record-list"] > .modmenu-card');
+        $this->assertMatchesRegularExpression('/(^|;)\s*border\s*:\s*0\s*;/', $body);
+        $this->assertMatchesRegularExpression('/(^|;)\s*margin\s*:\s*0\s*;/', $body);
+        $this->assertMatchesRegularExpression('/(^|;)\s*border-radius\s*:\s*0\s*;/', $body);
+    }
+
+    public function testHeroHasAFixedHeight(): void
+    {
+        $this->assertMatchesRegularExpression('/(^|;)\s*height\s*:\s*var\(--modmenu-hero-h,\s*340px\)/', $this->rule('.modmenu-hero'));
+    }
 }
