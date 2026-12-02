@@ -69,3 +69,87 @@
 }
 /* Harbor's chart-1 stays blue and readable with black text in both modes. */
 .modmenu-badge--private { background: var(--chart-1, #2a78d6); color: black; }
+
+/* ── 1.9: flat rows. Inside a record list a card is a row, not a card in a card:
+   Harbor's split section already draws the one card and the row dividers. ── */
+[data-slot="record-list"] > .modmenu-card { border: 0; border-radius: 0; margin: 0; }
+/* Without Harbor, keep a divider between rows. */
+:where([data-slot="record-list"] > .modmenu-card + .modmenu-card) { border-top: 1px solid var(--border, #ddd); }
+.modmenu-cards > .modmenu-card { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 0.75rem; align-items: start; }
+[data-slot="record-list"] > .modmenu-card > [data-part="actions"] { grid-column: 3; grid-row: 1; justify-content: flex-end; }
+.modmenu-card__check { width: 16px; padding-top: 3px; }
+.modmenu-card__main { min-width: 0; }
+.modmenu-card__main > p { margin: 0.25rem 0 0; }
+.modmenu-select { width: 16px; height: 16px; margin: 0; accent-color: var(--primary, #4a6fa5); }
+.modmenu-select[hidden] { display: none; }
+.modmenu-card.is-selected { background: color-mix(in srgb, var(--primary, #4a6fa5) 8%, transparent); }
+
+/* Section header: title and Update all side by side. */
+[data-slot="settings-section"] > header:has(.modmenu-update-all) { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
+.modmenu-update-all { margin: 0; }
+.modmenu-update-all[hidden] { display: none; }
+
+/* Updates summary on Browse: a strip of the section, not a box inside it. */
+.modmenu-settings .modmenu-updates { border: 0; border-radius: 0; margin: 0; border-bottom: 1px solid var(--border, #ddd); }
+
+/* Toolbar extras: category chips, sort direction, count line. */
+.modmenu-sortgrp { display: flex; }
+.modmenu-sortgrp select { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.modmenu-dir { border-top-left-radius: 0; border-bottom-left-radius: 0; margin: 0; padding: 0 0.6rem; min-width: 2.25rem; }
+.modmenu-toolbar__chips { flex: 1 0 100%; min-width: 0; }
+.modmenu-toolbar__field--source[hidden] { display: none; }
+.modmenu-chips { display: flex; flex-wrap: wrap; gap: 0.375rem; }
+.modmenu-chip { border: 1px solid var(--border, #ddd); border-radius: 999px; padding: 0.15rem 0.65rem; font-size: 0.8125rem; line-height: 1.4; background: transparent; color: inherit; cursor: pointer; }
+.modmenu-chip:hover { border-color: var(--primary, #4a6fa5); }
+.modmenu-chip[aria-pressed="true"] { background: var(--primary, #4a6fa5); color: var(--primary-foreground, #fff); border-color: var(--primary, #4a6fa5); }
+.modmenu-chip__n { opacity: 0.7; margin-left: 0.15rem; }
+.modmenu-toolbar__count { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: baseline; }
+.modmenu-linkbtn { background: none; border: 0; padding: 0; color: var(--primary, #4a6fa5); text-decoration: underline; cursor: pointer; font: inherit; }
+.modmenu-linkbtn[hidden] { display: none; }
+
+/* Bulk bar: a plain form without JS; with JS a sticky bar shown only while something is ticked. */
+.modmenu-bulk { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; margin: 0.75rem 0 0; }
+.modmenu-bulk[hidden] { display: none; }
+.modmenu-bulk.is-enhanced { position: sticky; bottom: 0.75rem; z-index: 20; padding: 0.6rem 0.9rem; border-radius: var(--radius, 4px); background: var(--primary, #4a6fa5); color: var(--primary-foreground, #fff); box-shadow: 0 8px 24px color-mix(in srgb, black 30%, transparent); }
+.modmenu-bulk.is-enhanced .modmenu-bulk__go { background: var(--primary-foreground, #fff); color: var(--primary, #4a6fa5); border-color: var(--primary-foreground, #fff); }
+.modmenu-bulk__grow { flex: 1; }
+.modmenu-bulk__clear { background: none; border: 0; padding: 0; color: inherit; text-decoration: underline; cursor: pointer; font: inherit; }
+.modmenu-bulk__clear[hidden] { display: none; }
+
+/* Latest hero: fixed height on every slide; slides move by an eased transform. */
+.modmenu-hero { --modmenu-hero-h: 340px; position: relative; height: var(--modmenu-hero-h, 340px); overflow: hidden; margin: 0 0 var(--settings-section-gap, 1.5rem); border: 1px solid var(--border, #ddd); border-radius: var(--radius, 4px); }
+.modmenu-hero[hidden] { display: none; }
+.modmenu-hero__track { display: flex; height: 100%; transition: transform 900ms cubic-bezier(0.65, 0, 0.35, 1); will-change: transform; }
+.modmenu-hero__track.is-snapping { transition: none; }
+.modmenu-hero__slide { flex: 0 0 100%; height: 100%; display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); }
+.modmenu-hero__shot { display: grid; place-items: center; overflow: hidden; min-height: 0; background: color-mix(in srgb, var(--muted, #eee) 35%, transparent); }
+/* Never upscale: a 16:10 shot fills the frame; any other shape sits at most at its own size. */
+.modmenu-hero__shot img { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; }
+.modmenu-hero__shot img.is-fill { width: 100%; height: 100%; object-fit: cover; object-position: top left; }
+.modmenu-hero__info { display: flex; flex-direction: column; gap: 0.5rem; padding: 1.25rem 1.4rem 3rem; min-height: 0; overflow: hidden; }
+.modmenu-hero__info > * { flex: none; margin: 0; }
+.modmenu-hero__kicker { font-size: 0.6875rem; letter-spacing: 0.08em; text-transform: uppercase; font-weight: 700; color: var(--primary, #4a6fa5); }
+.modmenu-hero__title { font-size: 1.375rem; margin: 0; }
+.modmenu-hero__badges { display: flex; gap: 0.375rem; flex-wrap: wrap; }
+.modmenu-hero__desc { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; color: var(--muted-foreground, #555); }
+.modmenu-hero__chrome { position: absolute; left: calc(60% + 1.4rem); right: 1.4rem; bottom: 1rem; display: flex; align-items: center; gap: 0.5rem; }
+.modmenu-hero__dots { display: flex; gap: 0.375rem; align-items: center; }
+.modmenu-hero__dot { width: 8px; height: 8px; padding: 0; border: 0; border-radius: 4px; background: var(--muted, #ccc); cursor: pointer; transition: width 300ms ease, background-color 300ms ease; }
+.modmenu-hero__dot[aria-current="true"] { width: 20px; background: var(--primary, #4a6fa5); }
+.modmenu-hero__pause { margin-left: auto; background: none; border: 0; padding: 0; color: var(--primary, #4a6fa5); text-decoration: underline; cursor: pointer; font: inherit; font-size: 0.8125rem; }
+.modmenu-hero__pause[hidden] { display: none; }
+@media (prefers-reduced-motion: reduce) { .modmenu-hero__track, .modmenu-hero__dot { transition: none; } }
+
+@media (max-width: 640px) {
+    .modmenu-cards > .modmenu-card { grid-template-columns: auto minmax(0, 1fr); }
+    [data-slot="record-list"] > .modmenu-card > [data-part="actions"] { grid-column: 2; grid-row: 2; justify-content: flex-start; margin-top: 0.5rem; }
+    .modmenu-hero { --modmenu-hero-h: 440px; }
+    .modmenu-hero__slide { grid-template-columns: 1fr; grid-template-rows: 214px minmax(0, 1fr); }
+    .modmenu-hero__info { padding: 0.75rem 0.9rem 2.5rem; gap: 0.375rem; }
+    .modmenu-hero__desc { -webkit-line-clamp: 2; }
+    .modmenu-hero__title { font-size: 1.125rem; }
+    .modmenu-hero__chrome { left: 0.9rem; right: 0.9rem; bottom: 0.75rem; }
+    .modmenu-chips { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 2px; }
+    .modmenu-chip { flex: none; }
+    .modmenu-bulk.is-enhanced { bottom: 0; border-radius: 0; }
+}
