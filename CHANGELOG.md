@@ -27,7 +27,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Use Harbor's settings layout and status colors on Installed, Browse, Upload and Sources. ModMenu works without Harbor.
 - Use the same confirmation pattern for plugin removal and load ModMenu assets only on its own routes.
 
-## 1.7.0 — Unreleased
+## 1.7.0 — not released on its own; shipped in 1.8.0 (2026-11-30)
 
 ### Added
 
