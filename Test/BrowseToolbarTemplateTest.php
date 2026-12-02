@@ -15,9 +15,9 @@ use Kanboard\Plugin\ModMenu\Model\PluginManager;
  */
 class BrowseToolbarTemplateTest extends Base
 {
-    private function browse(array $plugins, array $counts = []): string
+    private function browse(array $plugins, array $counts = [], array $extra = []): string
     {
-        return $this->container['template']->render('ModMenu:settings/directory', [
+        return $this->container['template']->render('ModMenu:settings/directory', $extra + [
             'tab' => 'browse', 'errors' => [], 'is_configured' => true, 'updates' => [],
             'category_counts' => $counts,
             'plugins' => array_map(fn ($p) => $p + ['version' => '1.0.0', 'status' => 'available', 'category' => 'Other', 'added' => '', 'last_updated' => ''], $plugins),
@@ -67,37 +67,60 @@ class BrowseToolbarTemplateTest extends Base
         $this->assertMatchesRegularExpression('#<input type="search" id="modmenu-search" class="modmenu-toolbar__search"[^>]*placeholder="Search plugins"#', $bar);
     }
 
-    public function testCategorySelectListsAllThenEachCategoryWithCounts()
+    public function testCategoryChipsListAllThenEachCategoryWithCounts()
     {
         $bar = $this->toolbar($this->sample());
-        preg_match('#<select id="modmenu-category"[^>]*>(.*?)</select>#s', $bar, $m);
-        $this->assertNotEmpty($m);
-        preg_match_all('#<option value="([^"]*)"[^>]*>\s*(.*?)\s*</option>#s', $m[1], $opts, PREG_SET_ORDER);
+        $this->assertMatchesRegularExpression('#<div id="modmenu-category" class="modmenu-chips" role="group" aria-labelledby="modmenu-category-label">#', $bar);
+        preg_match_all('#<button type="button" class="modmenu-chip" data-category="([^"]*)" aria-pressed="(true|false)">\s*(.*?)\s*<span class="modmenu-chip__n">(\d+)</span>\s*</button>#s', $bar, $chips, PREG_SET_ORDER);
         $this->assertSame(
-            [['all', 'All categories (3)'], ['Fun', 'Fun (2)'], ['Reporting', 'Reporting (1)']],
-            array_map(fn ($o) => [$o[1], $o[2]], $opts)
+            [['', 'true', 'All', '3'], ['Fun', 'false', 'Fun', '2'], ['Reporting', 'false', 'Reporting', '1']],
+            array_map(fn ($c) => [$c[1], $c[2], $c[3], $c[4]], $chips)
         );
-        $this->assertMatchesRegularExpression('#<label for="modmenu-category"#', $bar);
     }
 
-    public function testSortSelectDefaultsToLastUpdated()
+    public function testSortOffersFiveOrdersAndADirectionToggle()
     {
         $bar = $this->toolbar($this->sample());
         preg_match('#<select id="modmenu-sort"[^>]*>(.*?)</select>#s', $bar, $m);
         $this->assertNotEmpty($m);
         preg_match_all('#<option value="([^"]*)"([^>]*)>\s*(.*?)\s*</option>#s', $m[1], $opts, PREG_SET_ORDER);
         $this->assertSame(
-            [['updated', 'Last updated'], ['added', 'First submitted'], ['author', 'Author']],
+            [['updated', 'Last updated'], ['added', 'Newly added'], ['name', 'Name'], ['author', 'Author'], ['category', 'Category']],
             array_map(fn ($o) => [$o[1], $o[3]], $opts)
         );
         $this->assertStringContainsString('selected', $opts[0][2]);
         $this->assertMatchesRegularExpression('#<label for="modmenu-sort"#', $bar);
+        $this->assertMatchesRegularExpression('#<button type="button" id="modmenu-dir" class="btn modmenu-dir" data-dir="desc" aria-label="Descending" title="Descending"#', $bar);
+    }
+
+    public function testStatusAndStateFiltersOfferTheProposedChoices()
+    {
+        $bar = $this->toolbar($this->sample());
+        foreach ([
+            'modmenu-status' => [['all', 'Any status'], ['installed', 'Installed'], ['available', 'Not installed'], ['update', 'Update available']],
+            'modmenu-state' => [['all', 'Any state'], ['enabled', 'Enabled'], ['disabled', 'Disabled'], ['conflict', 'Conflict']],
+        ] as $id => $expected) {
+            preg_match('#<select id="' . $id . '"[^>]*>(.*?)</select>#s', $bar, $m);
+            $this->assertNotEmpty($m, $id);
+            preg_match_all('#<option value="([^"]*)"[^>]*>\s*(.*?)\s*</option>#s', $m[1], $opts, PREG_SET_ORDER);
+            $this->assertSame($expected, array_map(fn ($o) => [$o[1], $o[2]], $opts), $id);
+        }
+    }
+
+    public function testSourceFilterShowsOnlyWithTwoOrMoreSources()
+    {
+        $this->assertStringNotContainsString('id="modmenu-source"', $this->sample());
+        $html = $this->browse([['name' => 'A'], ['name' => 'B']], ['Other' => 2], ['sources' => ['acme/private', 'carmelosantana/dir']]);
+        preg_match('#<select id="modmenu-source"[^>]*>(.*?)</select>#s', $html, $m);
+        $this->assertNotEmpty($m);
+        preg_match_all('#<option value="([^"]*)"[^>]*>\s*(.*?)\s*</option>#s', $m[1], $opts, PREG_SET_ORDER);
+        $this->assertSame([['all', 'Any source'], ['acme/private', 'acme/private'], ['carmelosantana/dir', 'carmelosantana/dir']], array_map(fn ($o) => [$o[1], $o[2]], $opts));
     }
 
     public function testLiveCountAndHiddenEmptyState()
     {
         $html = $this->sample();
-        $this->assertMatchesRegularExpression('#<p class="modmenu-toolbar__count" aria-live="polite" data-format="Showing \{shown\} of \{total\}">\s*Showing 3 of 3\s*</p>#', $html);
+        $this->assertMatchesRegularExpression('#<p class="modmenu-toolbar__count">\s*<span aria-live="polite" data-format="Showing \{shown\} of \{total\}">\s*Showing 3 of 3\s*</span>#', $html);
         $this->assertMatchesRegularExpression('#<p class="modmenu-empty"[^>]*\shidden[\s>][^<]*No plugins match\.#', $html);
     }
 
@@ -105,7 +128,7 @@ class BrowseToolbarTemplateTest extends Base
     {
         $html = $this->sample();
         $this->assertMatchesRegularExpression(
-            '#<div class="modmenu-card" data-part="record" data-title="Pulse" data-name="Pulse" data-search="pulse pulse activity heatmap carmelo santana reporting" data-category="Reporting" data-author="Carmelo Santana" data-added="2026-11-18" data-updated="2026-11-19">#',
+            '#<div class="modmenu-card" data-part="record" data-title="Pulse" data-name="Pulse" data-search="pulse pulse activity heatmap carmelo santana reporting" data-category="Reporting" data-author="Carmelo Santana" data-added="2026-11-18" data-updated="2026-11-19" data-status="available" data-state="" data-conflict="0" data-source="">#',
             $html
         );
         // Title falls back to name; missing fields render empty.
@@ -123,7 +146,7 @@ class BrowseToolbarTemplateTest extends Base
         $this->assertStringContainsString('data-title="A &quot;quoted&quot; &lt;b&gt;title&lt;/b&gt;"', $html);
         $this->assertStringContainsString('data-author="O&#039;Brien &amp; Co"', $html);
         $this->assertStringContainsString('data-category="&quot;&gt;&lt;script&gt;"', $html);
-        $this->assertStringContainsString('<option value="&quot;&gt;&lt;script&gt;">', $html);
+        $this->assertStringContainsString('data-category="&quot;&gt;&lt;script&gt;" aria-pressed="false"', $html);
     }
 
     public function testCardShowsACategoryBadge()
@@ -152,11 +175,11 @@ class BrowseToolbarTemplateTest extends Base
         $this->assertDoesNotMatchRegularExpression('/\son[a-z]+=/', $html);
     }
 
-    public function testZeroCategoryShowsAsABadgeAndAnOption()
+    public function testZeroCategoryShowsAsABadgeAndAChip()
     {
         $html = $this->browse([['name' => 'Z', 'category' => '0']], ['0' => 1]);
         $this->assertMatchesRegularExpression('#<span class="modmenu-category">\s*0\s*</span>#', $html);
-        $this->assertMatchesRegularExpression('#<option value="0">\s*0 \(1\)\s*</option>#', $html);
+        $this->assertMatchesRegularExpression('#<button type="button" class="modmenu-chip" data-category="0" aria-pressed="false">\s*0\s*<span class="modmenu-chip__n">1</span>#', $html);
     }
 
     public function testCardsCarryTheirNameForTieBreaks()
@@ -179,7 +202,7 @@ class BrowseToolbarTemplateTest extends Base
         $this->assertMatchesRegularExpression('#\shidden[\s>]#', $card[0]);
         $this->assertStringContainsString('data-deprecated="1"', $card[0]);
         $this->assertMatchesRegularExpression('#<form method="post" class="modmenu-action"[^>]*>\s*.*?name="name" value="ShadcnTheme".*?>Install</button>\s*</form>#s', $html);
-        $this->assertStringContainsString('All categories (1)', $html);
+        $this->assertMatchesRegularExpression('#data-category="" aria-pressed="true">\s*All\s*<span class="modmenu-chip__n">1</span>#', $html);
         $this->assertStringContainsString('Showing 1 of 1', $html);
     }
 
@@ -222,5 +245,72 @@ class BrowseToolbarTemplateTest extends Base
             ->setConstructorArgs([$this->container])->onlyMethods(['manager'])->getMock();
         $controller->method('manager')->willReturn($manager);
         $controller->directory();
+    }
+
+    // ── Bulk select ─────────────────────────────────────────────────────────
+
+    private function bulkSample(): string
+    {
+        return $this->browse([
+            ['name' => 'New', 'status' => 'available', 'download' => 'https://x/new.zip'],
+            ['name' => 'Old', 'status' => 'update', 'version' => '2.0.0', 'download' => 'https://x/old.zip'],
+            ['name' => 'Same', 'status' => 'installed', 'download' => 'https://x/same.zip'],
+            ['name' => 'Off', 'status' => 'disabled', 'download' => 'https://x/off.zip'],
+            ['name' => 'NoZip', 'status' => 'available'],
+        ], ['Other' => 5]);
+    }
+
+    public function testOnlyInstallableAndUpdatableCardsGetACheckbox()
+    {
+        $html = $this->bulkSample();
+        preg_match_all('#<input type="checkbox" class="modmenu-select" name="names\[\]" value="([^"]+)" form="modmenu-bulk" aria-label="Select ([^"]+)">#', $html, $m);
+        $this->assertSame(['New', 'Old'], $m[1]);
+    }
+
+    public function testBulkFormPostsTheSelectionBackToBrowse()
+    {
+        $html = $this->bulkSample();
+        $this->assertSame(1, preg_match('#<form id="modmenu-bulk" class="modmenu-bulk" method="post" action="([^"]+)"[^>]*>(.*?)</form>#s', $html, $form));
+        $this->assertStringContainsString('action=applySelected', html_entity_decode($form[1]));
+        $this->assertStringContainsString('name="csrf_token"', $form[2]);
+        $this->assertStringContainsString('<input type="hidden" name="back" value="browse">', $form[2]);
+        $this->assertMatchesRegularExpression('#<button type="submit" class="btn btn-blue modmenu-bulk__go"[^>]*>\s*Install or update selected\s*</button>#', $form[2]);
+        $this->assertStringContainsString('class="modmenu-bulk__count" aria-live="polite"', $form[2]);
+    }
+
+    public function testCardsCarryStatusStateConflictAndSource()
+    {
+        $html = $this->browse([
+            ['name' => 'Off', 'status' => 'disabled', 'source_url' => 'https://raw.githubusercontent.com/acme/dir/main/plugins.json', 'conflicts' => ['Harbor']],
+            ['name' => 'On', 'status' => 'installed'],
+        ], ['Other' => 2]);
+        $this->assertStringContainsString('data-name="Off" data-search="off off other" data-category="Other" data-author="" data-added="" data-updated="" data-status="disabled" data-state="disabled" data-conflict="1" data-source="acme/dir"', $html);
+        $this->assertStringContainsString('data-name="On" data-search="on on other" data-category="Other" data-author="" data-added="" data-updated="" data-status="installed" data-state="enabled" data-conflict="0" data-source=""', $html);
+    }
+
+    // ── Latest hero ─────────────────────────────────────────────────────────
+
+    public function testLatestHeroRendersHiddenSlidesWithEveryScreenshotForTheScriptToPick()
+    {
+        $latest = [[
+            'name' => 'Steward', 'title' => 'Steward', 'version' => '1.3.0', 'status' => 'available', 'category' => 'Admin',
+            'description' => 'Admin tools', 'last_updated' => '2026-11-30', 'download' => 'https://x/s.zip',
+            'screenshots' => ['https://x/1.webp', 'https://x/"2".webp'],
+        ]];
+        $html = $this->browse([['name' => 'Steward']], ['Other' => 1], ['latest' => $latest]);
+
+        $this->assertMatchesRegularExpression('#<section class="modmenu-hero" hidden aria-roledescription="carousel" aria-label="Latest releases" data-min-width="960" data-max="6">#', $html);
+        $this->assertSame(1, preg_match('#<div class="modmenu-hero__slide" role="group" aria-roledescription="slide" data-shots="([^"]*)">#', $html, $slide));
+        $this->assertSame(['https://x/1.webp', 'https://x/"2".webp'], json_decode(html_entity_decode($slide[1], ENT_QUOTES), true));
+        $this->assertStringContainsString('Latest · 2026-11-30', $html);
+        $this->assertMatchesRegularExpression('#<h3 class="modmenu-hero__title">\s*Steward\s*</h3>#', $html);
+        $this->assertMatchesRegularExpression('#<div class="modmenu-hero__track">.*name="name" value="Steward".*>Install</button>#s', $html);
+        $this->assertStringContainsString('class="modmenu-hero__dots"', $html);
+        $this->assertMatchesRegularExpression('#<button type="button" class="modmenu-hero__pause"[^>]*>\s*Pause\s*</button>#', $html);
+    }
+
+    public function testNoHeroWithoutCandidates()
+    {
+        $this->assertStringNotContainsString('modmenu-hero', $this->sample());
     }
 }

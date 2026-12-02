@@ -745,8 +745,33 @@ class ControllerFlowTest extends Base
         $none = strpos($body, 'data-title="No date"');
         $this->assertNotFalse($new);
         $this->assertTrue($new < $old && $old < $none, 'newest update first, undated last');
-        $this->assertMatchesRegularExpression('#<option value="Fun">\s*Fun \(2\)\s*</option>#', $body);
-        $this->assertMatchesRegularExpression('#<option value="Other">\s*Other \(1\)\s*</option>#', $body);
+        $this->assertMatchesRegularExpression('#data-category="Fun" aria-pressed="false">\s*Fun <span class="modmenu-chip__n">2</span>#', $body);
+        $this->assertMatchesRegularExpression('#data-category="Other" aria-pressed="false">\s*Other <span class="modmenu-chip__n">1</span>#', $body);
+    }
+
+    public function testBrowseRendersTheLatestHeroFromScreenshottedEntries()
+    {
+        $listing = [
+            ['name' => 'Shot', 'title' => 'Shot', 'version' => '1.0.0', 'last_updated' => '2026-11-30', 'screenshots' => ['https://img.example.com/a.webp']],
+            ['name' => 'Plain', 'title' => 'Plain', 'version' => '1.0.0', 'last_updated' => '2026-12-01'],
+        ];
+        $this->container['modMenuDirectoryDownloader'] = new ArchiveDownloader(
+            static fn () => ['140.82.112.3'],
+            static function ($url, $address, $header, $write) use ($listing) {
+                $write(null, json_encode($listing));
+                return [200, null];
+            }
+        );
+        $m = $this->manager();
+        $m->method('activeConflicts')->willReturn([]);
+        $m->method('updatesAvailable')->willReturn([]);
+
+        $this->controller($m)->directory();
+
+        $this->assertSame(1, substr_count($this->bodies[0], 'class="modmenu-hero__slide"'));
+        $this->assertStringContainsString('img.example.com', $this->bodies[0]);
+        // One source configured: no Source filter.
+        $this->assertStringNotContainsString('id="modmenu-source"', $this->bodies[0]);
     }
 
     // ── Update all ─────────────────────────────────────────────────────────

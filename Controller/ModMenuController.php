@@ -101,12 +101,32 @@ class ModMenuController extends BaseController
             'tab' => 'browse',
             'plugins' => $plugins,
             'category_counts' => DirectoryClient::categoryCounts($plugins),
+            'latest' => DirectoryClient::latest($plugins, self::LATEST_CANDIDATES),
+            'sources' => self::sourceLabels($plugins),
             'errors' => $result['errors'],
             'updates' => $updates,
             'is_configured' => $manager->isConfigured(),
             'frozen' => $result['frozen'],
             'private_ok' => $result['private_ok'],
         ]));
+    }
+
+    /** Hero candidates sent to the page; it keeps the first six with a sharp screenshot. */
+    private const LATEST_CANDIDATES = 10;
+
+    /** Sorted, distinct labels of the sources the listed plugins came from. */
+    private static function sourceLabels(array $plugins): array
+    {
+        $labels = [];
+        foreach ($plugins as $p) {
+            $label = DirectoryClient::sourceLabel((string) ($p['source_url'] ?? ''));
+            if ($label !== '') {
+                $labels[$label] = true;
+            }
+        }
+        $labels = array_keys($labels);
+        sort($labels);
+        return $labels;
     }
 
     public function sources()

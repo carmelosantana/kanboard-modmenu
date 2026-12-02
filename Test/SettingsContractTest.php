@@ -78,9 +78,12 @@ class SettingsContractTest extends Base
         foreach (['install', 'update'] as $action) {
             $this->assertNotNull($page->querySelector('[data-part="actions"] form[action*="action='.$action.'"]'));
         }
-        foreach (['modmenu-search', 'modmenu-category', 'modmenu-sort'] as $id) {
+        foreach (['modmenu-search', 'modmenu-status', 'modmenu-state', 'modmenu-sort'] as $id) {
             $this->assertNotNull($page->querySelector('[data-slot="setting"] [data-part="control"] #'.$id));
         }
+        // Category chips are a full-width row of the toolbar, not a labelled setting.
+        $this->assertNotNull($page->querySelector('.modmenu-toolbar #modmenu-category[role="group"]'));
+        $this->assertNotNull($page->querySelector('form#modmenu-bulk'));
     }
 
     public function testSourcesRendersTheSettingsContract(): void
@@ -122,7 +125,8 @@ class SettingsContractTest extends Base
         $content = '#config-section .sidebar-content';
         $this->assertSettingsContract($this->html, 'split', $content, false);
         $page = HTMLDocument::createFromString($this->html, LIBXML_NOERROR)->querySelector($content.' [data-slot="settings-page"]');
-        foreach ($page->querySelectorAll('input:not([type="hidden"]), select, textarea') as $control) {
+        // Row checkboxes (.modmenu-select) pick records for the bulk bar; each carries its own aria-label.
+        foreach ($page->querySelectorAll('input:not([type="hidden"]):not(.modmenu-select), select, textarea') as $control) {
             $id = $control->getAttribute('id');
             $this->assertNotNull($page->querySelector('[data-slot="setting"] label[for="'.$id.'"]'), 'Missing setting label for '.$id);
         }
