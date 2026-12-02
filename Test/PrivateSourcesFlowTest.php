@@ -789,7 +789,7 @@ class PrivateSourcesFlowTest extends Base
     {
         $download = 'https://public.example/'.$name.'-'.$version.'.zip';
         $zip = $this->zip($name, $version);
-        $this->publicPlugins[] = ['name' => $name, 'version' => $version, 'download' => $download];
+        $this->publicPlugins[] = ['name' => $name, 'version' => $version, 'download' => $download, 'sha256' => hash_file('sha256', $zip)];
         $this->routes[$download] = static function ($write) use ($zip) {
             $write(null, (string) file_get_contents($zip));
             return [200, null];

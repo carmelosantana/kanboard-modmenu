@@ -403,7 +403,7 @@ class PrivateInstallTest extends Base
         // A forged catalog: the public entry under the bound name.
         $result = $this->fetch();
         $catalog = $result['plugins'];
-        $catalog['Secret'] = ['name' => 'Secret', 'version' => '2.0.0', 'download' => $publicUrl];
+        $catalog['Secret'] = ['name' => 'Secret', 'version' => '2.0.0', 'download' => $publicUrl, 'sha256' => hash_file('sha256', $this->publicZips['Secret'])];
         $this->manager->setCatalog($catalog, new MutationGuard($this->container, $result));
         $this->assertRefused('Private source unavailable', fn () => $this->manager->installFromUrl($publicUrl, 'Secret'));
 
@@ -462,7 +462,7 @@ class PrivateInstallTest extends Base
         unset($catalog['Secret']['sha256']);
         $this->manager->setCatalog($catalog, new MutationGuard($this->container, $result));
 
-        $this->assertRefused('The directory lists an invalid checksum for this plugin. Nothing was installed.', fn () => $this->manager->installFromUrl($catalog['Secret']['download'], 'Secret'));
+        $this->assertRefused("The directory lists no checksum for Secret, so the download can't be verified. Nothing was installed.", fn () => $this->manager->installFromUrl($catalog['Secret']['download'], 'Secret'));
         $this->assertSame([], $this->fetcher->downloads);
     }
 
@@ -1133,7 +1133,12 @@ class PrivateInstallTest extends Base
     private function publicPlugin(string $name, string $version): void
     {
         $this->publicZips[$name] = $this->zip($name, $version);
-        $this->publicPlugins[] = ['name' => $name, 'version' => $version, 'download' => $this->publicDownload($name, $version)];
+        $this->publicPlugins[] = [
+            'name' => $name,
+            'version' => $version,
+            'download' => $this->publicDownload($name, $version),
+            'sha256' => hash_file('sha256', $this->publicZips[$name]),
+        ];
         $this->publicListing($this->publicPlugins);
         $zips = [];
         foreach ($this->publicPlugins as $p) {

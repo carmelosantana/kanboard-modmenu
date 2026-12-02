@@ -387,7 +387,7 @@ class ControllerFlowTest extends Base
         $manager->setArchiveDownloader($downloader);
 
         $this->assertMigrationFailure($manager, "Couldn't migrate ShadcnTheme to Harbor, so nothing changed. Couldn't install Harbor, so ShadcnTheme stays active. Unable to download the plugin archive.", [
-            'Harbor' => ['download' => 'https://x/harbor.zip'],
+            'Harbor' => ['download' => 'https://x/harbor.zip', 'sha256' => str_repeat('0', 64)],
         ]);
     }
 
@@ -523,6 +523,7 @@ class ControllerFlowTest extends Base
 
         $entry = [
             'download' => 'https://x/harbor.zip',
+            'sha256' => hash_file('sha256', $zipPath),
             'requires' => [['plugin' => 'Foundation']],
             'replaces' => ['ShadcnTheme'],
         ];
@@ -678,7 +679,7 @@ class ControllerFlowTest extends Base
         $manager->setArchiveDownloader($downloader);
         $activeBefore = scandir($root . '/active');
 
-        $catalog = ['Foundation' => ['download' => 'https://x/foundation.zip']];
+        $catalog = ['Foundation' => ['download' => 'https://x/foundation.zip', 'sha256' => hash_file('sha256', $zipPath)]];
         $digest = $this->confirmMigration($manager, $catalog);
         $this->post(['name' => 'ShadcnTheme', 'action' => 'migrate', 'plan_digest' => $digest]);
         $this->controller($manager, $catalog)->resolve();
@@ -1478,6 +1479,7 @@ class ControllerFlowTest extends Base
         $catalog = ['Harbor' => [
             'name' => 'Harbor',
             'download' => 'https://example.com/harbor.zip',
+            'sha256' => hash_file('sha256', $archive),
             'conflicts' => ['Rival'],
             'requires' => [],
         ]];

@@ -829,7 +829,8 @@ class PluginManagerTest extends Base
             $this->assertFileExists($this->disabled . '/Harbor/Plugin.php');
         };
 
-        $this->assertSame('Harbor', $manager->migrate('ShadcnTheme', ['Harbor' => ['download' => $url] + $metadata], true));
+        $catalog = ['Harbor' => ['download' => $url, 'sha256' => hash_file('sha256', $zip)] + $metadata];
+        $this->assertSame('Harbor', $manager->migrate('ShadcnTheme', $catalog, true));
         $this->assertSame('check conflicts', $events[0]);
         $this->assertSame(['download Harbor', 'enable Foundation', 'disable ShadcnTheme', 'enable Harbor'],
             array_values(array_diff($events, ['check conflicts'])));
@@ -851,7 +852,9 @@ class PluginManagerTest extends Base
             ['requires' => [['plugin' => 'Foundation', 'min_version' => '2.0.0']]],
             ['requires' => $requires, 'conflicts' => ['OtherTheme']],
         ] as $metadata) {
-            $this->stubDownloads([$url => $this->makeZip('Harbor', '2.0.0', null, $metadata)]);
+            $zip = $this->makeZip('Harbor', '2.0.0', null, $metadata);
+            $this->stubDownloads([$url => $zip]);
+            $catalog['Harbor']['sha256'] = hash_file('sha256', $zip);
             try {
                 $this->manager->migrate('ShadcnTheme', $catalog, true);
                 $this->fail('Expected archive metadata to stop migration.');
@@ -879,8 +882,8 @@ class PluginManagerTest extends Base
             'Second' => $this->makeZip('Second', '2.0.0'),
             'Outdated' => $this->makeZip('Outdated', '2.0.0'),
         ];
-        foreach (array_keys($archives) as $name) {
-            $catalog[$name] = ['download' => "https://x/$name.zip", 'version' => '2.0.0'];
+        foreach ($archives as $name => $zip) {
+            $catalog[$name] = ['download' => "https://x/$name.zip", 'version' => '2.0.0', 'sha256' => hash_file('sha256', $zip)];
         }
         $catalog['Harbor']['requires'] = $requires;
 
@@ -931,13 +934,13 @@ class PluginManagerTest extends Base
     {
         $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
         $requires = [['plugin' => 'Foundation']];
-        $catalog = [
-            'Harbor' => ['download' => 'https://x/Harbor.zip', 'requires' => $requires],
-            'Foundation' => ['download' => 'https://x/Foundation.zip', 'version' => '1.0.0'],
-        ];
         $archives = [
             'Harbor' => $this->makeZip('Harbor', '2.0.0', null, ['requires' => $requires]),
             'Foundation' => $this->makeZip('Foundation', '1.0.0'),
+        ];
+        $catalog = [
+            'Harbor' => ['download' => 'https://x/Harbor.zip', 'requires' => $requires, 'sha256' => hash_file('sha256', $archives['Harbor'])],
+            'Foundation' => ['download' => 'https://x/Foundation.zip', 'version' => '1.0.0', 'sha256' => hash_file('sha256', $archives['Foundation'])],
         ];
         $downloader = $this->createMock(ArchiveDownloader::class);
         $downloader->method('download')->willReturnCallback(fn ($url) => $archives[basename($url, '.zip')]);
@@ -998,13 +1001,14 @@ class PluginManagerTest extends Base
         $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
         $url = 'https://x/harbor.zip';
         $downloader = $this->createMock(ArchiveDownloader::class);
-        $downloader->method('download')->willReturn($this->makeZip('Harbor', '2.0.0', null, [
+        $zip = $this->makeZip('Harbor', '2.0.0', null, [
             'requires' => [['plugin' => 'Unavailable']],
-        ]));
+        ]);
+        $downloader->method('download')->willReturn($zip);
         $this->manager->setArchiveDownloader($downloader);
 
         try {
-            $this->manager->migrate('ShadcnTheme', ['Harbor' => ['download' => $url]]);
+            $this->manager->migrate('ShadcnTheme', ['Harbor' => ['download' => $url, 'sha256' => hash_file('sha256', $zip)]]);
             $this->fail('Expected installed requirements to stop migration.');
         } catch (ModMenuException $e) {
             $this->assertStringStartsWith("Couldn't migrate ShadcnTheme to Harbor, so nothing changed.", $e->getMessage());
@@ -1019,7 +1023,8 @@ class PluginManagerTest extends Base
             'requires' => [['plugin' => 'Foundation', 'min_version' => '2.0.0']],
         ]);
         $this->seedPlugin($this->active, 'Foundation', '1.0.0');
-        $this->stubDownloads(['https://x/foundation.zip' => $this->makeZip('Foundation', '2.0.0')]);
+        $zip = $this->makeZip('Foundation', '2.0.0');
+        $this->stubDownloads(['https://x/foundation.zip' => $zip]);
         file_put_contents($this->disabled . '/ShadcnTheme', 'keep');
         $this->seedPlugin($this->active, '.modmenu-failed-Foundation', '0.9.0');
         file_put_contents($this->active . '/Foundation/original', 'preserve this file');
@@ -1027,7 +1032,7 @@ class PluginManagerTest extends Base
 
         try {
             $this->manager->migrate('ShadcnTheme', [
-                'Foundation' => ['download' => 'https://x/foundation.zip', 'version' => '2.0.0'],
+                'Foundation' => ['download' => 'https://x/foundation.zip', 'version' => '2.0.0', 'sha256' => hash_file('sha256', $zip)],
             ], true);
             $this->fail('Expected disable to fail.');
         } catch (ModMenuException $e) {
@@ -1081,10 +1086,11 @@ class PluginManagerTest extends Base
     {
         $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
         $url = 'https://x/harbor.zip';
-        $this->stubDownloads([$url => $this->makeZip('Other', '2.0.0')]);
+        $zip = $this->makeZip('Other', '2.0.0');
+        $this->stubDownloads([$url => $zip]);
 
         try {
-            $this->manager->migrate('ShadcnTheme', ['Harbor' => ['download' => $url]]);
+            $this->manager->migrate('ShadcnTheme', ['Harbor' => ['download' => $url, 'sha256' => hash_file('sha256', $zip)]]);
             $this->fail('Expected install to fail.');
         } catch (ModMenuException $e) {
             $this->assertSame("Couldn't migrate ShadcnTheme to Harbor, so nothing changed. Couldn't install Harbor, so ShadcnTheme stays active. " .
@@ -1137,8 +1143,9 @@ class PluginManagerTest extends Base
     public function testMigrationFindsTheSuccessorUnderAnotherSpelling()
     {
         $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'harbor']]);
-        $this->stubDownloads(['https://x/harbor.zip' => $this->makeZip('Harbor', '2.0.0')]);
-        $catalog = ['Harbor' => ['version' => '2.0.0', 'download' => 'https://x/harbor.zip']];
+        $zip = $this->makeZip('Harbor', '2.0.0');
+        $this->stubDownloads(['https://x/harbor.zip' => $zip]);
+        $catalog = ['Harbor' => ['version' => '2.0.0', 'download' => 'https://x/harbor.zip', 'sha256' => hash_file('sha256', $zip)]];
 
         $this->assertSame('Harbor', $this->manager->migrationSuccessor('ShadcnTheme', $catalog));
         $this->assertSame('Harbor', $this->manager->prepareMigration('ShadcnTheme', $catalog));
@@ -1196,21 +1203,21 @@ class PluginManagerTest extends Base
         $this->seedPlugin($this->active, 'Alpha', '1.0.0');
         $this->seedPlugin($this->active, 'Beta', '1.0.0');
         $this->seedPlugin($this->active, 'Gamma', '1.0.0');
-        $this->stubDownloads([
+        $zips = [
             'https://x/alpha.zip' => $this->makeZip('Alpha', '1.1.0'),
-            'https://x/beta.zip'  => '',
             'https://x/gamma.zip' => $this->makeZip('Gamma', '1.1.0'),
-        ]);
+        ];
+        $this->stubDownloads($zips);
         $catalog = [
-            'Alpha' => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip'],
-            'Beta'  => ['version' => '1.1.0', 'download' => 'https://x/beta.zip'],
-            'Gamma' => ['version' => '1.1.0', 'download' => 'https://x/gamma.zip'],
+            'Alpha' => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip', 'sha256' => hash_file('sha256', $zips['https://x/alpha.zip'])],
+            'Beta'  => ['version' => '1.1.0', 'download' => 'https://x/beta.zip', 'sha256' => str_repeat('0', 64)],
+            'Gamma' => ['version' => '1.1.0', 'download' => 'https://x/gamma.zip', 'sha256' => hash_file('sha256', $zips['https://x/gamma.zip'])],
         ];
 
         $result = $this->manager->updateAll($catalog);
 
         $this->assertSame(['Alpha', 'Gamma'], $result['updated']);
-        $this->assertSame(['Beta'], array_keys($result['failed']));
+        $this->assertSame(['Beta' => 'Unable to download the plugin archive.'], $result['failed']);
         $versions = array_column($this->manager->listInstalled(), 'version', 'name');
         $this->assertSame(['Alpha' => '1.1.0', 'Beta' => '1.0.0', 'Gamma' => '1.1.0'], $versions);
     }
@@ -1222,15 +1229,16 @@ class PluginManagerTest extends Base
         $this->seedPlugin($this->active, 'Alpha', '1.0.0');
         $this->seedPlugin($this->active, 'Beta', '1.0.0');
         $this->seedPlugin($this->active, 'Gamma', '1.0.0');
-        $this->stubDownloads([
+        $zips = [
             'https://x/alpha.zip' => $this->makeZip('Alpha', '1.1.0'),
             'https://x/beta.zip'  => $this->makeZip('Beta', '1.1.0'),
             'https://x/gamma.zip' => $this->makeZip('Gamma', '1.1.0'),
-        ]);
+        ];
+        $this->stubDownloads($zips);
         $catalog = [
-            'Alpha' => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip'],
-            'Beta'  => ['version' => '1.1.0', 'download' => 'https://x/beta.zip'],
-            'Gamma' => ['version' => '1.1.0', 'download' => 'https://x/gamma.zip'],
+            'Alpha' => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip', 'sha256' => hash_file('sha256', $zips['https://x/alpha.zip'])],
+            'Beta'  => ['version' => '1.1.0', 'download' => 'https://x/beta.zip', 'sha256' => hash_file('sha256', $zips['https://x/beta.zip'])],
+            'Gamma' => ['version' => '1.1.0', 'download' => 'https://x/gamma.zip', 'sha256' => hash_file('sha256', $zips['https://x/gamma.zip'])],
         ];
 
         $result = $this->manager->applySelected(['Gamma', 'Alpha'], $catalog);
@@ -1246,13 +1254,14 @@ class PluginManagerTest extends Base
     public function testApplySelectedInstallsAndUpdatesInOneRun()
     {
         $this->seedPlugin($this->active, 'Alpha', '1.0.0');
-        $this->stubDownloads([
+        $zips = [
             'https://x/alpha.zip' => $this->makeZip('Alpha', '1.1.0'),
             'https://x/beta.zip'  => $this->makeZip('Beta', '2.0.0'),
-        ]);
+        ];
+        $this->stubDownloads($zips);
         $catalog = [
-            'Alpha' => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip'],
-            'Beta'  => ['version' => '2.0.0', 'download' => 'https://x/beta.zip'],
+            'Alpha' => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip', 'sha256' => hash_file('sha256', $zips['https://x/alpha.zip'])],
+            'Beta'  => ['version' => '2.0.0', 'download' => 'https://x/beta.zip', 'sha256' => hash_file('sha256', $zips['https://x/beta.zip'])],
         ];
 
         $result = $this->manager->applySelected(['Beta', 'Alpha'], $catalog);
@@ -1264,13 +1273,14 @@ class PluginManagerTest extends Base
 
     public function testApplySelectedInstallsATickedDependencyBeforeItsDependent()
     {
-        $this->stubDownloads([
+        $zips = [
             'https://x/base.zip'  => $this->makeZip('Base', '1.0.0'),
             'https://x/child.zip' => $this->makeZip('Child', '1.0.0', null, ['requires' => [['plugin' => 'Base']]]),
-        ]);
+        ];
+        $this->stubDownloads($zips);
         $catalog = [
-            'Child' => ['version' => '1.0.0', 'download' => 'https://x/child.zip', 'requires' => [['plugin' => 'Base']]],
-            'Base'  => ['version' => '1.0.0', 'download' => 'https://x/base.zip'],
+            'Child' => ['version' => '1.0.0', 'download' => 'https://x/child.zip', 'sha256' => hash_file('sha256', $zips['https://x/child.zip']), 'requires' => [['plugin' => 'Base']]],
+            'Base'  => ['version' => '1.0.0', 'download' => 'https://x/base.zip', 'sha256' => hash_file('sha256', $zips['https://x/base.zip'])],
         ];
 
         $result = $this->manager->applySelected(['Child', 'Base'], $catalog);
@@ -1316,10 +1326,11 @@ class PluginManagerTest extends Base
     public function testApplySelectedSkipsUnlistedMisspelledAndUpToDateNames()
     {
         $this->seedPlugin($this->active, 'Alpha', '1.1.0');
-        $this->stubDownloads(['https://x/beta.zip' => $this->makeZip('Beta', '1.0.0')]);
+        $zip = $this->makeZip('Beta', '1.0.0');
+        $this->stubDownloads(['https://x/beta.zip' => $zip]);
         $catalog = [
             'Alpha' => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip'],
-            'Beta'  => ['version' => '1.0.0', 'download' => 'https://x/beta.zip'],
+            'Beta'  => ['version' => '1.0.0', 'download' => 'https://x/beta.zip', 'sha256' => hash_file('sha256', $zip)],
         ];
 
         $result = $this->manager->applySelected(['Alpha', 'beta', 'Nope', '../etc', 'Beta', 'Beta'], $catalog);
@@ -1363,8 +1374,8 @@ class PluginManagerTest extends Base
         });
         $this->manager->setArchiveDownloader($downloader);
         $catalog = [
-            'ModMenu' => ['version' => '1.1.0', 'download' => 'https://x/mm.zip'],
-            'Alpha'   => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip'],
+            'ModMenu' => ['version' => '1.1.0', 'download' => 'https://x/mm.zip', 'sha256' => hash_file('sha256', $zips['https://x/mm.zip'])],
+            'Alpha'   => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip', 'sha256' => hash_file('sha256', $zips['https://x/alpha.zip'])],
         ];
 
         $result = $this->manager->applySelected(['ModMenu', 'Alpha'], $catalog);
@@ -1417,7 +1428,7 @@ class PluginManagerTest extends Base
         $url = 'https://x/harbor.zip';
         $this->stubDownloads([$url => '']);
         $this->manager->setCatalog([
-            'Harbor' => ['name' => 'Harbor', 'download' => $url, 'conflicts' => ['Rival']],
+            'Harbor' => ['name' => 'Harbor', 'download' => $url, 'sha256' => str_repeat('0', 64), 'conflicts' => ['Rival']],
         ]);
 
         try {
@@ -1638,10 +1649,11 @@ class PluginManagerTest extends Base
             $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
             if ($action === 'update') {
                 $url = 'https://x/harbor.zip';
-                $this->stubDownloads([$url => $this->makeZip('Harbor', '2.0.0')]);
+                $zip = $this->makeZip('Harbor', '2.0.0');
+                $this->stubDownloads([$url => $zip]);
                 $this->assertSame(
                     ['updated' => [], 'failed' => ['Harbor' => $message]],
-                    $this->manager->updateAll(['Harbor' => ['version' => '2.0.0', 'download' => $url]])
+                    $this->manager->updateAll(['Harbor' => ['version' => '2.0.0', 'download' => $url, 'sha256' => hash_file('sha256', $zip)]])
                 );
             } else {
                 try {
@@ -1764,6 +1776,60 @@ class PluginManagerTest extends Base
 
         $this->assertSame('Alpha', $this->manager->installFromUrl($url, 'Alpha'));
         $this->assertFileDoesNotExist($path);
+    }
+
+    /** @dataProvider directoryChecksumActions */
+    public function testDirectoryEntryWithoutChecksumIsRefused(string $action, bool $installed): void
+    {
+        $url = 'https://x/alpha.zip';
+        $catalog = ['Alpha' => ['download' => $url, 'version' => '2.0.0']];
+        $zip = $this->makeZip('Alpha', '2.0.0');
+        $downloads = [];
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $downloader->method('download')->willReturnCallback(function (string $url) use ($zip, &$downloads): string {
+            $downloads[] = $url;
+            return $zip;
+        });
+        $this->manager->setArchiveDownloader($downloader)->setCatalog($catalog);
+        if ($installed) {
+            $this->seedNamespaced('Alpha', '1.0.0');
+        }
+        $before = $this->manager->installedMap();
+
+        try {
+            $failure = match ($action) {
+                'install' => $this->manager->installFromUrl($url, 'Alpha'),
+                'updateAll' => $this->manager->updateAll($catalog)['failed']['Alpha'] ?? null,
+                'applySelected' => $this->manager->applySelected(['Alpha'], $catalog)['failed']['Alpha'] ?? null,
+            };
+        } catch (ModMenuException $e) {
+            $failure = $e->getMessage();
+        }
+
+        $this->assertSame("The directory lists no checksum for Alpha, so the download can't be verified. Nothing was installed.", $failure);
+        $this->assertSame([], $downloads);
+        $this->assertSame($before, $this->manager->installedMap());
+    }
+
+    public static function directoryChecksumActions(): array
+    {
+        return [
+            'install' => ['install', false],
+            'update' => ['updateAll', true],
+            'bulk install' => ['applySelected', false],
+            'bulk update' => ['applySelected', true],
+        ];
+    }
+
+    public function testUploadAndInstallFromUrlStillNeedNoChecksum(): void
+    {
+        $url = 'https://x/alpha.zip';
+        $this->stubDownloads([$url => $this->makeZip('Alpha', '1.0.0')]);
+
+        $this->assertSame('Alpha', $this->manager->installFromUrl($url));
+        $this->assertSame('Beta', $this->manager->installFromFile($this->makeZip('Beta', '1.0.0')));
+        $this->assertFileExists("{$this->active}/Alpha/Plugin.php");
+        $this->assertFileExists("{$this->active}/Beta/Plugin.php");
     }
 
     public function testInstallFromUrlAcceptsMatchingUppercaseChecksum()
@@ -1906,9 +1972,11 @@ class PluginManagerTest extends Base
     {
         $this->seedNamespaced('Alpha', '1.0.0');
         $this->seedNamespaced('Beta', '1.0.0');
-        $this->stubDownloads(['https://x/alpha.zip' => $this->makeZip('Beta', '9.0.0')]);
+        $url = 'https://x/alpha.zip';
+        $zip = $this->makeZip('Beta', '9.0.0');
+        $this->stubDownloads([$url => $zip]);
 
-        $result = $this->manager->updateAll(['Alpha' => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip']]);
+        $result = $this->manager->updateAll(['Alpha' => ['version' => '1.1.0', 'download' => $url, 'sha256' => hash_file('sha256', $zip)]]);
 
         $this->assertSame([], $result['updated']);
         $this->assertArrayHasKey('Alpha', $result['failed']);
