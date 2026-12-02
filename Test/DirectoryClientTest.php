@@ -1097,4 +1097,39 @@ class DirectoryClientTest extends Base
             $this->assertSame(['Alpha', 'Beta'], array_column(DirectoryClient::sortPlugins([$b, $a], $order), 'name'), $order);
         }
     }
+
+    // ── Latest hero candidates ──────────────────────────────────────────────
+
+    public function testLatestPicksNewestReleasesWithScreenshots()
+    {
+        $plugins = [
+            ['name' => 'Old', 'last_updated' => '2026-01-01', 'added' => '2025-01-01', 'screenshots' => ['https://x/old.webp']],
+            ['name' => 'NoShots', 'last_updated' => '2026-12-01', 'added' => '2026-01-01'],
+            ['name' => 'TieOlder', 'last_updated' => '2026-11-30', 'added' => '2026-01-01', 'screenshots' => ['https://x/a.webp', 'https://x/b.webp']],
+            ['name' => 'TieNewer', 'last_updated' => '2026-11-30', 'added' => '2026-06-01', 'screenshots' => ['https://x/c.webp']],
+            ['name' => 'Gone', 'last_updated' => '2026-12-02', 'added' => '2026-06-01', 'screenshots' => ['https://x/d.webp'], 'deprecated' => ['superseded_by' => 'X']],
+            ['name' => 'Undated', 'screenshots' => ['https://x/e.webp']],
+        ];
+
+        $latest = DirectoryClient::latest($plugins, 3);
+
+        $this->assertSame(['TieNewer', 'TieOlder', 'Old'], array_column($latest, 'name'));
+        $this->assertSame(['https://x/a.webp', 'https://x/b.webp'], $latest[1]['screenshots']);
+    }
+
+    public function testLatestIgnoresNonStringScreenshots()
+    {
+        $plugins = [['name' => 'Odd', 'last_updated' => '2026-11-30', 'screenshots' => [['x'], 5]]];
+        $this->assertSame([], DirectoryClient::latest($plugins, 3));
+    }
+
+    // ── Source labels ───────────────────────────────────────────────────────
+
+    public function testSourceLabelNamesAGithubRepoOrElseTheHost()
+    {
+        $this->assertSame('carmelosantana/kanboard-modmenu-directory',
+            DirectoryClient::sourceLabel('https://raw.githubusercontent.com/carmelosantana/kanboard-modmenu-directory/main/plugins.json'));
+        $this->assertSame('plugins.example.com', DirectoryClient::sourceLabel('https://plugins.example.com/kb/plugins.json'));
+        $this->assertSame('', DirectoryClient::sourceLabel(''));
+    }
 }

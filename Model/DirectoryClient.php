@@ -64,6 +64,39 @@ class DirectoryClient extends Base
     }
 
     /** Non-deprecated entries per category, A–Z (case-insensitive) with Other last. */
+    /**
+     * Candidates for Browse's Latest hero: entries with screenshots, newest
+     * last_updated first (ties: newest added, then name), deprecated and undated
+     * ones left out. The page drops any whose best screenshot is too small.
+     */
+    public static function latest(array $plugins, int $limit): array
+    {
+        $out = [];
+        foreach ($plugins as $plugin) {
+            $shots = array_values(array_filter((array) ($plugin['screenshots'] ?? []), 'is_string'));
+            if ($shots === [] || ! empty($plugin['deprecated']) || (string) ($plugin['last_updated'] ?? '') === '') {
+                continue;
+            }
+            $plugin['screenshots'] = $shots;
+            $out[] = $plugin;
+        }
+        usort($out, static fn (array $a, array $b): int =>
+            [(string) $b['last_updated'], (string) ($b['added'] ?? ''), (string) ($a['name'] ?? '')]
+            <=> [(string) $a['last_updated'], (string) ($a['added'] ?? ''), (string) ($b['name'] ?? '')]);
+
+        return array_slice($out, 0, max(0, $limit));
+    }
+
+    /** A short name for a source: owner/repo for a GitHub raw URL, else the host. */
+    public static function sourceLabel(string $url): string
+    {
+        $github = GithubUrl::source($url);
+        if ($github !== null) {
+            return $github['owner'] . '/' . $github['repo'];
+        }
+        return strtolower((string) (parse_url($url, PHP_URL_HOST) ?? ''));
+    }
+
     public static function categoryCounts(array $plugins): array
     {
         $counts = [];
