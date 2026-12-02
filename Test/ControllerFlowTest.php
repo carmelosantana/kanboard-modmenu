@@ -815,6 +815,90 @@ class ControllerFlowTest extends Base
         $this->assertStringNotContainsString('directory', end($this->redirects));
     }
 
+    // ── Apply selected (bulk install and update) ───────────────────────────
+
+    public function testApplySelectedPassesTheTickedNamesAndFlashesWhatHappened()
+    {
+        $m = $this->manager();
+        $m->expects($this->once())->method('applySelected')->with(['Alpha', 'Beta'], ['A' => ['x']], $this->anything())
+            ->willReturn(['installed' => ['Beta'], 'updated' => ['Alpha'], 'skipped' => [], 'failed' => []]);
+        $this->post(['names' => ['Alpha', 'Beta'], 'back' => 'browse']);
+
+        $this->controller($m, ['A' => ['x']])->applySelected();
+
+        $this->assertSame('Installed 1: Beta. Updated 1: Alpha.', $this->flashes['success']);
+        $this->assertStringContainsString('directory', end($this->redirects));
+    }
+
+    public function testApplySelectedReportsSkippedAndFailedAsOneFailure()
+    {
+        $m = $this->manager();
+        $m->method('applySelected')->willReturn([
+            'installed' => ['Beta'], 'updated' => [],
+            'skipped' => ['Child' => 'Needs Base. Tick it too, or install Child on its own.'],
+            'failed' => ['Gamma' => 'checksum mismatch'],
+        ]);
+        $this->post(['names' => ['Beta', 'Child', 'Gamma'], 'back' => 'browse']);
+
+        $this->controller($m)->applySelected();
+
+        $this->assertArrayNotHasKey('success', $this->flashes);
+        $this->assertStringContainsString('Installed 1: Beta.', $this->flashes['failure']);
+        $this->assertStringContainsString('Skipped Child (Needs Base. Tick it too, or install Child on its own.)', $this->flashes['failure']);
+        $this->assertStringContainsString('Could not change Gamma (checksum mismatch)', $this->flashes['failure']);
+    }
+
+    public function testApplySelectedWithNothingTickedChangesNothing()
+    {
+        foreach ([[], ['names' => 'Alpha'], ['names' => []], ['names' => [['nested']]]] as $values) {
+            $m = $this->manager();
+            $m->expects($this->never())->method('applySelected');
+            $this->flashes = [];
+            $this->post($values + ['back' => 'installed']);
+
+            $this->controller($m)->applySelected();
+
+            $this->assertSame('Select at least one plugin.', $this->flashes['failure']);
+            $this->assertStringNotContainsString('directory', end($this->redirects));
+        }
+    }
+
+    public function testApplySelectedGoesBackToInstalledWhenAskedOrWhenModMenuUpdated()
+    {
+        $m = $this->manager();
+        $m->method('applySelected')->willReturn(['installed' => [], 'updated' => ['Alpha', 'ModMenu'], 'skipped' => [], 'failed' => []]);
+        $this->post(['names' => ['Alpha', 'ModMenu'], 'back' => 'browse']);
+
+        $this->controller($m)->applySelected();
+
+        $this->assertStringContainsString('ModMenu updated to', $this->flashes['success']);
+        $this->assertStringNotContainsString('directory', end($this->redirects));
+    }
+
+    public function testApplySelectedRequiresCsrf()
+    {
+        $m = $this->manager();
+        $m->expects($this->never())->method('applySelected');
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'POST'], [], ['csrf_token' => 'bad', 'names' => ['Alpha']]);
+
+        $this->expectException(AccessForbiddenException::class);
+        $this->controller($m)->applySelected();
+    }
+
+    public function testApplySelectedForbiddenForNonAdmin()
+    {
+        $session = $this->getMockBuilder(\Kanboard\Core\User\UserSession::class)
+            ->setConstructorArgs([$this->container])->onlyMethods(['isAdmin'])->getMock();
+        $session->method('isAdmin')->willReturn(false);
+        $this->container['userSession'] = $session;
+        $m = $this->manager();
+        $m->expects($this->never())->method('applySelected');
+        $this->post(['names' => ['Alpha']]);
+
+        $this->expectException(AccessForbiddenException::class);
+        $this->controller($m)->applySelected();
+    }
+
     // ── Conflict prompt: enable ────────────────────────────────────────────
 
     public function testEnableWithActiveConflictShowsTheDependencyPlanAndDoesNotEnable()

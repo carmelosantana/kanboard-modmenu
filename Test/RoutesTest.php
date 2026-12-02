@@ -41,6 +41,7 @@ class RoutesTest extends Base
             ['config/modmenu/plugin/install', 'ModMenuController', 'install'],
             ['config/modmenu/plugin/update', 'ModMenuController', 'update'],
             ['config/modmenu/plugin/update-all', 'ModMenuController', 'updateAll'],
+            ['config/modmenu/plugin/apply-selected', 'ModMenuController', 'applySelected'],
             ['config/modmenu/plugin/conflict', 'ModMenuController', 'resolveConflict'],
             ['config/modmenu/upload', 'UploadController', 'upload'],
         ];

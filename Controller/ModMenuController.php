@@ -712,6 +712,67 @@ class ModMenuController extends BaseController
         in_array(PluginManager::SELF, $updated, true) ? $this->backToInstalled() : $this->backToDirectory();
     }
 
+    /**
+     * Install or update the plugins ticked on Installed or Browse (names[]).
+     * The manager re-derives what each name means from a fresh catalog.
+     */
+    public function applySelected()
+    {
+        $this->requireAdmin();
+        $this->checkCSRFForm();
+        $this->csrfFormChecked = true;
+        $toDirectory = $this->postValue('back') === 'browse';
+        $names = $this->request->getRawValue('names') ?? [];
+        $names = is_array($names) ? array_values(array_filter($names, 'is_string')) : [];
+        if ($names === []) {
+            $this->flash->failure(t('Select at least one plugin.'));
+            $toDirectory ? $this->backToDirectory() : $this->backToInstalled();
+            return;
+        }
+        $guarded = $this->guardedCatalogOrRefuse($toDirectory);
+        if ($guarded === null) {
+            return;
+        }
+        [$catalog, $guard] = $guarded;
+        try {
+            $result = $this->manager()->applySelected($names, $catalog, $guard);
+        } catch (ModMenuException $e) {
+            $this->flash->failure($e->getMessage());
+            $toDirectory ? $this->backToDirectory() : $this->backToInstalled();
+            return;
+        }
+
+        $parts = [];
+        if ($result['installed'] !== []) {
+            $parts[] = t('Installed %d: %s.', count($result['installed']), implode(', ', $result['installed']));
+        }
+        if ($result['updated'] !== []) {
+            $parts[] = t('Updated %d: %s.', count($result['updated']), implode(', ', $result['updated']));
+        }
+        $selfUpdated = in_array(PluginManager::SELF, $result['updated'], true);
+        if ($selfUpdated) {
+            $version = (string) PluginSwap::readVersion(PLUGINS_DIR . '/' . PluginManager::SELF);
+            $parts[] = t('ModMenu updated to %s. The previous copy is removed once the new version has loaded.', $version);
+        }
+        foreach (['skipped' => 'Skipped %s.', 'failed' => 'Could not change %s.'] as $kind => $format) {
+            if ($result[$kind] !== []) {
+                $lines = [];
+                foreach ($result[$kind] as $plugin => $message) {
+                    $lines[] = $plugin . ' (' . $message . ')';
+                }
+                $parts[] = t($format, implode('; ', $lines));
+            }
+        }
+
+        // Core renders one flash (success wins): anything not done makes the whole report a failure.
+        if ($result['skipped'] !== [] || $result['failed'] !== []) {
+            $this->flash->failure(implode(' ', $parts));
+        } else {
+            $this->flash->success(implode(' ', $parts));
+        }
+        ($toDirectory && ! $selfUpdated) ? $this->backToDirectory() : $this->backToInstalled();
+    }
+
     public function resolve()
     {
         $this->requireAdmin();
