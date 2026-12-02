@@ -73,6 +73,32 @@ class ModMenuController extends BaseController
         ]));
     }
 
+    /**
+     * JSON for the Installed tab, fetched by modmenu.js after the page loads so the
+     * page itself never waits on the network: for each installed plugin the
+     * directory lists, its update version (or null), last_updated and source label.
+     */
+    public function installedCatalog()
+    {
+        $this->requireAdmin();
+        $catalog = $this->catalogResult()['plugins'];
+        $manager = $this->manager();
+        $updates = array_column($manager->updatesAvailable($catalog), 'to', 'plugin');
+        $out = [];
+        foreach ($manager->listInstalled() as $p) {
+            $entry = self::catalogEntry($catalog, (string) $p['name']);
+            if ($entry === []) {
+                continue;
+            }
+            $out[$p['name']] = [
+                'update' => $updates[$p['name']] ?? null,
+                'updated' => (string) ($entry['last_updated'] ?? ''),
+                'source' => DirectoryClient::sourceLabel((string) ($entry['source_url'] ?? '')),
+            ];
+        }
+        $this->response->json(['plugins' => $out]);
+    }
+
     public function directory()
     {
         $this->requireAdmin();

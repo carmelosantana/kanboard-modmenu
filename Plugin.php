@@ -81,6 +81,7 @@ class Plugin extends Base
         $this->route->addRoute('config/modmenu/plugin/update', 'ModMenuController', 'update', 'ModMenu');
         $this->route->addRoute('config/modmenu/plugin/update-all', 'ModMenuController', 'updateAll', 'ModMenu');
         $this->route->addRoute('config/modmenu/plugin/apply-selected', 'ModMenuController', 'applySelected', 'ModMenu');
+        $this->route->addRoute('config/modmenu/installed/catalog', 'ModMenuController', 'installedCatalog', 'ModMenu');
         $this->route->addRoute('config/modmenu/plugin/conflict', 'ModMenuController', 'resolveConflict', 'ModMenu');
         $this->route->addRoute('config/modmenu/upload', 'UploadController', 'upload', 'ModMenu');
 

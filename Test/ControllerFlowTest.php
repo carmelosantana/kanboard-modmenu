@@ -66,6 +66,7 @@ class ControllerFlowTest extends Base
     private $flashes;
     private $redirects;
     private $bodies;
+    private $json = [];
 
     public function setUp(): void
     {
@@ -94,8 +95,9 @@ class ControllerFlowTest extends Base
         $this->container['flash'] = $flash;
 
         $response = $this->getMockBuilder(\Kanboard\Core\Http\Response::class)
-            ->setConstructorArgs([$this->container])->onlyMethods(['redirect', 'html'])->getMock();
+            ->setConstructorArgs([$this->container])->onlyMethods(['redirect', 'html', 'json'])->getMock();
         $response->method('redirect')->willReturnCallback(function ($url) { $this->redirects[] = $url; });
+        $response->method('json')->willReturnCallback(function ($data) { $this->json[] = $data; });
         $response->method('html')->willReturnCallback(function ($body) { $this->bodies[] = $body; });
         $this->container['response'] = $response;
     }
@@ -772,6 +774,47 @@ class ControllerFlowTest extends Base
         $this->assertStringContainsString('img.example.com', $this->bodies[0]);
         // One source configured: no Source filter.
         $this->assertStringNotContainsString('id="modmenu-source"', $this->bodies[0]);
+    }
+
+    // ── Installed tab: catalog facts fetched after the page loads ──────────
+
+    public function testInstalledCatalogReportsUpdatesDatesAndSourcesOfInstalledPlugins()
+    {
+        $m = $this->manager();
+        $m->method('listInstalled')->willReturn([
+            ['name' => 'Alpha', 'status' => 'active'],
+            ['name' => 'Beta', 'status' => 'disabled'],
+            ['name' => 'Local', 'status' => 'active'],
+        ]);
+        $catalog = [
+            'Alpha' => ['name' => 'Alpha', 'version' => '1.1.0', 'last_updated' => '2026-11-30', 'source_url' => 'https://raw.githubusercontent.com/acme/dir/main/plugins.json'],
+            'Beta' => ['name' => 'Beta', 'version' => '2.0.0', 'last_updated' => '2026-10-01', 'source_url' => 'https://plugins.example.com/plugins.json'],
+            'Other' => ['name' => 'Other', 'version' => '1.0.0', 'last_updated' => '2026-12-01'],
+        ];
+        $m->expects($this->once())->method('updatesAvailable')->with($catalog)
+            ->willReturn([['plugin' => 'Alpha', 'from' => '1.0.0', 'to' => '1.1.0', 'download' => 'https://x/a.zip']]);
+
+        $this->controller($m, $catalog)->installedCatalog();
+
+        $this->assertSame([[
+            'plugins' => [
+                'Alpha' => ['update' => '1.1.0', 'updated' => '2026-11-30', 'source' => 'acme/dir'],
+                'Beta' => ['update' => null, 'updated' => '2026-10-01', 'source' => 'plugins.example.com'],
+            ],
+        ]], $this->json);
+    }
+
+    public function testInstalledCatalogForbiddenForNonAdmin()
+    {
+        $session = $this->getMockBuilder(\Kanboard\Core\User\UserSession::class)
+            ->setConstructorArgs([$this->container])->onlyMethods(['isAdmin'])->getMock();
+        $session->method('isAdmin')->willReturn(false);
+        $this->container['userSession'] = $session;
+        $m = $this->manager();
+        $m->expects($this->never())->method('updatesAvailable');
+
+        $this->expectException(AccessForbiddenException::class);
+        $this->controller($m)->installedCatalog();
     }
 
     // ── Update all ─────────────────────────────────────────────────────────
