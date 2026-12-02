@@ -943,6 +943,17 @@ class ControllerFlowTest extends Base
         $this->assertStringNotContainsString('directory', end($this->redirects));
     }
 
+    public function testApplySelectedRefusesMoreThanAHundredNames()
+    {
+        $m = $this->manager();
+        $m->expects($this->never())->method('applySelected');
+        $this->post(['names' => array_map(fn ($i) => "P$i", range(1, 101)), 'back' => 'browse']);
+
+        $this->controller($m)->applySelected();
+
+        $this->assertSame('Select at most 100 plugins at a time.', $this->flashes['failure']);
+    }
+
     public function testApplySelectedRequiresCsrf()
     {
         $m = $this->manager();

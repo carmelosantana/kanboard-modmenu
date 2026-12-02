@@ -140,6 +140,9 @@ class ModMenuController extends BaseController
     /** Hero candidates sent to the page; it keeps the first six with a sharp screenshot. */
     private const LATEST_CANDIDATES = 10;
 
+    /** Most names one bulk run accepts. */
+    private const MAX_SELECTED = 100;
+
     /** Sorted, distinct labels of the sources the listed plugins came from. */
     private static function sourceLabels(array $plugins): array
     {
@@ -770,6 +773,11 @@ class ModMenuController extends BaseController
         $toDirectory = $this->postValue('back') === 'browse';
         $names = $this->request->getRawValue('names') ?? [];
         $names = is_array($names) ? array_values(array_filter($names, 'is_string')) : [];
+        if (count($names) > self::MAX_SELECTED) {
+            $this->flash->failure(t('Select at most %d plugins at a time.', self::MAX_SELECTED));
+            $toDirectory ? $this->backToDirectory() : $this->backToInstalled();
+            return;
+        }
         if ($names === []) {
             $this->flash->failure(t('Select at least one plugin.'));
             $toDirectory ? $this->backToDirectory() : $this->backToInstalled();

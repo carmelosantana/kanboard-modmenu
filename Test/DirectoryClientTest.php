@@ -1117,6 +1117,13 @@ class DirectoryClientTest extends Base
         $this->assertSame(['https://x/a.webp', 'https://x/b.webp'], $latest[1]['screenshots']);
     }
 
+    public function testLatestKeepsAtMostFourScreenshotsPerEntry()
+    {
+        $shots = array_map(fn ($i) => "https://x/$i.webp", range(1, 50));
+        $latest = DirectoryClient::latest([['name' => 'Many', 'last_updated' => '2026-11-30', 'screenshots' => $shots]], 3);
+        $this->assertSame(array_slice($shots, 0, 4), $latest[0]['screenshots']);
+    }
+
     public function testLatestIgnoresNonStringScreenshots()
     {
         $plugins = [['name' => 'Odd', 'last_updated' => '2026-11-30', 'screenshots' => [['x'], 5]]];

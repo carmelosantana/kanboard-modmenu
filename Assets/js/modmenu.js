@@ -261,8 +261,9 @@
     function probe(url) {
         return new Promise(function (resolve) {
             var img = new Image();
-            img.onload = function () { resolve({ url: url, w: img.naturalWidth, h: img.naturalHeight }); };
-            img.onerror = function () { resolve(null); };
+            var timer = setTimeout(function () { img.src = ''; resolve(null); }, 8000);
+            img.onload = function () { clearTimeout(timer); resolve({ url: url, w: img.naturalWidth, h: img.naturalHeight }); };
+            img.onerror = function () { clearTimeout(timer); resolve(null); };
             img.src = url;
         });
     }

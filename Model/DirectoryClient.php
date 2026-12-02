@@ -69,6 +69,9 @@ class DirectoryClient extends Base
      * last_updated first (ties: newest added, then name), deprecated and undated
      * ones left out. The page drops any whose best screenshot is too small.
      */
+    /** Screenshots per hero candidate the page may measure; a listing cannot make it fetch more. */
+    public const LATEST_SHOTS = 4;
+
     public static function latest(array $plugins, int $limit): array
     {
         $out = [];
@@ -77,7 +80,7 @@ class DirectoryClient extends Base
             if ($shots === [] || ! empty($plugin['deprecated']) || (string) ($plugin['last_updated'] ?? '') === '') {
                 continue;
             }
-            $plugin['screenshots'] = $shots;
+            $plugin['screenshots'] = array_slice($shots, 0, self::LATEST_SHOTS);
             $out[] = $plugin;
         }
         usort($out, static fn (array $a, array $b): int =>
