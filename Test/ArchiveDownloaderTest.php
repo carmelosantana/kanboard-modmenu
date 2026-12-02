@@ -475,8 +475,10 @@ class ArchiveDownloaderTest extends TestCase
         );
     }
 
-    public function testVerboseIsOff(): void
+    public function testCurlOptionsArePinned(): void
     {
+        $timeout = 2500;
+        $connectTimeout = 1000;
         $options = (new ReflectionMethod(ArchiveDownloader::class, 'curlOptions'))->invoke(
             null,
             'https://api.github.com/a',
@@ -484,10 +486,16 @@ class ArchiveDownloaderTest extends TestCase
             fn () => 0,
             fn () => 0,
             ['Authorization: Bearer T'],
-            1000,
-            1000
+            $timeout,
+            $connectTimeout
         );
 
+        $this->assertFalse($options[CURLOPT_FOLLOWLOCATION]);
+        $this->assertSame(CURLPROTO_HTTPS, $options[CURLOPT_PROTOCOLS]);
+        $this->assertSame(CURLPROTO_HTTPS, $options[CURLOPT_REDIR_PROTOCOLS]);
+        $this->assertSame('', $options[CURLOPT_PROXY]);
+        $this->assertSame($connectTimeout, $options[CURLOPT_CONNECTTIMEOUT_MS]);
+        $this->assertSame($timeout, $options[CURLOPT_TIMEOUT_MS]);
         $this->assertArrayHasKey(CURLOPT_VERBOSE, $options);
         $this->assertFalse($options[CURLOPT_VERBOSE]);
         $this->assertArrayNotHasKey(CURLINFO_HEADER_OUT, $options);
