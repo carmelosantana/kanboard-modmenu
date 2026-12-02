@@ -1339,7 +1339,7 @@ class PluginManagerTest extends Base
         $result = $this->manager->applySelected(['ALPHA'], $catalog);
 
         $this->assertSame([], $result['updated']);
-        $this->assertStringContainsString('"Alpha"', $result['skipped']['ALPHA']);
+        $this->assertStringContainsString('lists this plugin as &quot;Alpha&quot;', $result['skipped']['ALPHA']);
     }
 
     public function testApplySelectedRefusesEverythingWhenNothingIsTicked()
