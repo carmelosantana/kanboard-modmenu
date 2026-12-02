@@ -68,6 +68,11 @@ class PrivateInstallSpyManager extends PluginManager
         }
         return $this->failRemoval ? false : parent::removeTree($dir);
     }
+
+    protected function quarantinePluginCopy(string $path): bool
+    {
+        return ! $this->failRemoval && parent::quarantinePluginCopy($path);
+    }
 }
 
 /** A catalog lock whose exclusive hold refuses instead of blocking (same-process interleavings). */
@@ -183,6 +188,7 @@ class PrivateInstallTest extends Base
 
         $this->assertRefused('Could not remove &quot;Secret&quot;. Its folder may be a bind mount or read-only.', fn () => $this->manager->uninstall('Secret'));
 
+        $this->assertDirectoryExists($this->active.'/Secret');
         $this->assertSame(['secret' => $id], $this->bindings());
     }
 

@@ -666,6 +666,11 @@ class ControllerFlowTest extends Base
                 $this->removalAttempted = true;
                 return false;
             }
+
+            protected function quarantinePluginCopy(string $path): bool
+            {
+                return false;
+            }
         };
         $this->migrationFixture('Harbor', ['requires' => [['plugin' => 'Foundation']]], $manager);
         $root = $this->migrationFixtureRoot;
@@ -686,6 +691,7 @@ class ControllerFlowTest extends Base
 
         $this->assertStringStartsWith("Couldn't fully roll back the migration from ShadcnTheme to Harbor.", $this->flashes['failure']);
         $this->assertStringContainsString('enable Harbor', $this->flashes['failure']);
+        $this->assertStringContainsString(t('Could not remove "%s". Its folder may be a bind mount or read-only.', 'Foundation'), $this->flashes['failure']);
         $this->assertTrue($manager->removalAttempted);
         $this->assertSame($activeBefore, scandir($root . '/active'));
         $this->assertSame('disabled', $manager->installedMap()['Foundation']['status']);

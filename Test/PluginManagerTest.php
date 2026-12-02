@@ -185,6 +185,30 @@ class PluginManagerTest extends Base
         $this->assertDirectoryDoesNotExist("{$this->active}/Alpha");
     }
 
+    public function testUndeletableCopyIsQuarantined(): void
+    {
+        $manager = new class ($this->container) extends PluginManager {
+            protected function removeTree(string $dir): bool
+            {
+                return false;
+            }
+        };
+        $manager->setDirectories($this->active, $this->disabled);
+
+        foreach ([$this->active, $this->disabled] as $parent) {
+            $this->seedPlugin($parent, 'Alpha', '1.0.0');
+
+            $manager->uninstall('Alpha');
+
+            $this->assertDirectoryDoesNotExist("$parent/Alpha");
+            $trash = glob("$parent/.modmenu-trash-*", GLOB_ONLYDIR);
+            $this->assertCount(1, $trash);
+            $this->assertMatchesRegularExpression('/^\.modmenu-trash-[0-9a-f]{16}$/D', basename($trash[0]));
+            $this->assertFileExists($trash[0] . '/Plugin.php');
+            $this->assertArrayNotHasKey('Alpha', $manager->installedMap());
+        }
+    }
+
     public function testDisableRefusesSelf()
     {
         $this->seedPlugin($this->active, 'ModMenu', '1.0.0');

@@ -474,7 +474,7 @@ class PluginManager extends Base
 
     private function removePluginCopy(string $name, string $path): void
     {
-        if (! $this->removeTree($path)) {
+        if (! $this->removeTree($path) && ! $this->quarantinePluginCopy($path)) {
             throw new ModMenuException(t('Could not remove "%s". Its folder may be a bind mount or read-only.', $name));
         }
     }
@@ -1795,5 +1795,10 @@ class PluginManager extends Base
     protected function removeTree(string $dir): bool
     {
         return PluginSwap::removeTree($dir);
+    }
+
+    protected function quarantinePluginCopy(string $path): bool
+    {
+        return @rename($path, dirname($path) . '/.modmenu-trash-' . bin2hex(random_bytes(8)));
     }
 }
