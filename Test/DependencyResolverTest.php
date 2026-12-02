@@ -5,6 +5,7 @@ require_once 'tests/units/Base.php';
 use KanboardTests\units\Base;
 use Kanboard\Plugin\ModMenu\Model\DependencyResolver;
 use Kanboard\Plugin\ModMenu\Model\DirectoryClient;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 class DependencyResolverTest extends Base
 {
@@ -73,10 +74,20 @@ class DependencyResolverTest extends Base
         $this->assertSame('Harbor', $c['plugin']);
     }
 
-    public function testCatalogReplacesClaimIsIgnoredWhileTheOriginalIsListed()
+    public static function listedOriginalMetadata(): array
+    {
+        return [
+            'current original' => [[]],
+            'raw deprecation without a successor' => [['deprecated' => true]],
+        ];
+    }
+
+    /** @dataProvider listedOriginalMetadata */
+    #[DataProvider('listedOriginalMetadata')]
+    public function testCatalogReplacesClaimIsIgnoredWhileTheOriginalIsListed(array $metadata): void
     {
         $catalog = [
-            'X' => ['version' => '1.0.0', 'download' => 'https://x/x.zip'],
+            'X' => ['version' => '1.0.0', 'download' => 'https://x/x.zip'] + $metadata,
             'Y' => ['version' => '2.0.0', 'download' => 'https://x/y.zip', 'replaces' => ['X']],
         ];
 
@@ -84,42 +95,63 @@ class DependencyResolverTest extends Base
 
         $this->assertArrayNotHasKey('satisfied_by', $c);
         $this->assertSame('X', $c['plugin']);
+        $this->assertSame('missing', $c['status']);
+        $this->assertSame('install', $c['action']);
         $this->assertSame('https://x/x.zip', $c['download']);
         $this->assertSame('1.0.0', $c['min_version']);
     }
 
-    public function testCatalogReplacesClaimIsFollowedWhenTheOriginalIsDeprecatedOrUnlisted()
+    public static function catalogsWithReplaceableOriginal(): array
     {
         $replacement = ['Y' => ['version' => '2.0.0', 'download' => 'https://x/y.zip', 'replaces' => ['X']]];
-        $catalogs = [
-            ['X' => ['version' => '1.0.0', 'download' => 'https://x/x.zip', 'deprecated' => true]] + $replacement,
-            $replacement,
+        $original = [
+            'version' => '1.0.0',
+            'download' => 'https://x/x.zip',
+            'deprecated' => ['superseded_by' => 'Z', 'since' => '1.0.0'],
         ];
 
-        foreach ($catalogs as $catalog) {
-            $c = DependencyResolver::classify($this->dep('X', '1.0.0'), [], $catalog);
-
-            $this->assertSame('Y', $c['plugin']);
-            $this->assertSame('Y', $c['satisfied_by']);
-            $this->assertSame('https://x/y.zip', $c['download']);
-        }
+        return [
+            'deprecated original with an unlisted successor' => [['X' => $original] + $replacement],
+            'unlisted original' => [$replacement],
+        ];
     }
 
-    public function testClassifyUsesSuccessorDownloadFromEitherCatalogDeclaration()
+    /** @dataProvider catalogsWithReplaceableOriginal */
+    #[DataProvider('catalogsWithReplaceableOriginal')]
+    public function testCatalogReplacesClaimIsFollowedWhenTheOriginalIsDeprecatedOrUnlisted(array $catalog): void
+    {
+        $c = DependencyResolver::classify($this->dep('X', '1.0.0'), [], $catalog);
+
+        $this->assertSame('Y', $c['plugin']);
+        $this->assertSame('Y', $c['satisfied_by']);
+        $this->assertSame('https://x/y.zip', $c['download']);
+    }
+
+    public static function catalogsWithSuccessorDeclarations(): array
     {
         $harbor = ['version' => '2.0.0', 'download' => 'https://x/harbor.zip'];
-        $old = ['version' => '1.3.0', 'download' => 'https://x/shadcn.zip'];
-        $catalogs = [
-            ['ShadcnTheme' => $old + ['deprecated' => true], 'Harbor' => $harbor + ['replaces' => ['ShadcnTheme']]],
-            ['ShadcnTheme' => $old + ['deprecated' => ['superseded_by' => 'Harbor']], 'Harbor' => $harbor],
+        $old = [
+            'version' => '1.3.0',
+            'download' => 'https://x/shadcn.zip',
+            'deprecated' => ['superseded_by' => 'Harbor', 'since' => '1.0.0'],
         ];
-        foreach ($catalogs as $catalog) {
-            $c = DependencyResolver::classify($this->dep('ShadcnTheme', '9.0.0'), [], $catalog);
-            $this->assertSame('missing', $c['status']);
-            $this->assertSame('install', $c['action']);
-            $this->assertSame('https://x/harbor.zip', $c['download']);
-            $this->assertSame('Harbor', $c['satisfied_by']);
-        }
+
+        return [
+            'superseded_by and replaces' => [['ShadcnTheme' => $old, 'Harbor' => $harbor + ['replaces' => ['ShadcnTheme']]]],
+            'superseded_by only' => [['ShadcnTheme' => $old, 'Harbor' => $harbor]],
+        ];
+    }
+
+    /** @dataProvider catalogsWithSuccessorDeclarations */
+    #[DataProvider('catalogsWithSuccessorDeclarations')]
+    public function testClassifyUsesSuccessorDownloadFromEitherCatalogDeclaration(array $catalog): void
+    {
+        $c = DependencyResolver::classify($this->dep('ShadcnTheme', '9.0.0'), [], $catalog);
+
+        $this->assertSame('missing', $c['status']);
+        $this->assertSame('install', $c['action']);
+        $this->assertSame('https://x/harbor.zip', $c['download']);
+        $this->assertSame('Harbor', $c['satisfied_by']);
     }
 
     public function testClassifyPrefersTheActiveRequestedPlugin()

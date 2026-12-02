@@ -47,6 +47,9 @@ class DependencyResolver extends Base
 
     /**
      * Prefer an installed successor, with an active one ahead of a disabled one.
+     * Honor directory `replaces` claims only if the original is unlisted or
+     * deprecated with a successor. This prevents a lower-priority source from
+     * redirecting a current, listed requirement (Kanboard #7412).
      */
     public static function successorFor(string $name, array $installedMap, array $catalog): ?string
     {
@@ -62,7 +65,7 @@ class DependencyResolver extends Base
             if ($successor !== null && ! PluginName::same($successor, $name)) {
                 $candidates[$successor] = true;
             }
-            if ($source === 'catalog' && $original !== null && empty($original['deprecated'])) {
+            if ($source === 'catalog' && $original !== null && $deprecated === null) {
                 continue;
             }
             foreach ($entries as $candidate => $entry) {
