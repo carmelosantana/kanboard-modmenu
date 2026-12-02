@@ -5,6 +5,22 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## 1.9.0 — Unreleased
+
+### Added
+
+- **Update selected** on Installed and **Install or update selected** on Browse: tick plugins and run them in one go. The server re-checks every name; installs never pull in a requirement you did not tick and never touch a conflict, and ModMenu updates last.
+- **Latest** on Browse: a carousel of the most recently updated plugins with a sharp screenshot (each plugin's largest, at least 960 px wide, never upscaled), at a fixed height, with eased sliding, Pause, and no auto-advance under reduced motion.
+- Filters for Status, State (enabled, disabled, conflict) and Source (with two or more sources), category chips that combine, and a direction toggle for every sort. New sorts: Name and Category on Browse; Name, Last updated and Status on Installed.
+- The Installed tab gets the same toolbar. It marks updates, dates and sources after the page loads, so the page itself still makes no network request.
+
+### Changed
+
+- Plugin rows are flat rows of their section instead of cards inside a card (Installed, Browse and Sources).
+- One fixture now pins the Browse sort order in both PHP and JavaScript (Kanboard #7348).
+
+---
+
 ## 1.8.0 — 2026-11-30
 
 - Fix the Sources URL placeholder and require confirmation before removing a source (Kanboard #7646).

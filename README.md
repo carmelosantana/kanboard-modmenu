@@ -15,8 +15,8 @@ ModMenu adds a **Settings → ModMenu** page with four tabs:
 
 | Tab | Purpose |
 |---|---|
-| **Installed** | Lists every plugin currently in `plugins/` (active) or `data/modmenu_disabled/` (disabled), with enable, disable, and remove actions. |
-| **Browse** | Fetches plugin listings from the configured directory sources and shows install/update buttons for each entry, linked screenshot thumbnails, and an **Update all (N)** button when installed plugins have updates. A toolbar filters by search and category and sorts the list. |
+| **Installed** | Lists every plugin currently in `plugins/` (active) or `data/modmenu_disabled/` (disabled), with enable, disable, and remove actions. Tick plugins with updates and choose **Update selected**, or **Update all (N)**. |
+| **Browse** | Fetches plugin listings from the configured directory sources: a **Latest** carousel of recent releases, install/update buttons and screenshot thumbnails for each entry, **Install or update selected** for ticked entries, and **Update all (N)** when installed plugins have updates. A toolbar filters and sorts the list. |
 | **Upload** | WordPress-style zip upload — drop a `.zip` archive to install a plugin directly. |
 | **Sources** | Manage the directory source URLs that Browse fetches from, including [private sources](#private-sources). Ships with one bundled default source. |
 
@@ -91,22 +91,49 @@ with the list of `from → to` versions. It updates each one through the same ve
 as a single update and keeps going past a failure; the result lists what was updated and
 what failed. ModMenu itself, if outdated, is updated last.
 
+## Update selected, Install or update selected
+
+Tick the plugins you want and the bar at the bottom of the list runs them in one go:
+**Update selected** on Installed, **Install or update selected** on Browse. Each name is
+checked again on the server against a fresh copy of the directory:
+
+- An update runs exactly as **Update all** does.
+- An install goes ahead only when its requirements are already met or are ticked too
+  (they install first). A requirement you did not tick, or a conflict with an active plugin,
+  skips that plugin with the reason; install it on its own to review its plan.
+- ModMenu itself, if ticked, is updated last.
+
+The result lists what was installed, updated, skipped and failed. Without JavaScript the
+bar is a plain form under the list.
+
 ## Browsing the directory
 
-Browse lists entries newest update first. Above the cards, a toolbar narrows and re-orders
-the list without reloading the page:
+Browse opens with **Latest**: a carousel of up to six of the most recently updated
+plugins that have a screenshot at least 960 px wide (each plugin's largest screenshot is
+used, never upscaled). It moves on every six seconds and stops while you point at or
+focus it, with **Pause** to stop it; with reduced motion turned on it does not move by itself.
 
-- **Search** — type to drill down. Every word you type must appear in the plugin's title,
-  name, description, author or category (case-insensitive).
-- **Category** — one category at a time, each with its count. Entries without a
-  `category` are filed under **Other**.
-- **Sort** — **Last updated** (newest first, the default), **First submitted** (oldest
-  first) or **Author** (A–Z). Entries without the date or author sort last; ties sort by title, then name.
+Below it, a toolbar narrows and re-orders the list without reloading the page. Installed
+has the same toolbar without categories:
 
-A "Showing N of M" line follows the filter, with "No plugins match." when nothing does.
-Each card shows its category and, when known, the date it was last updated. The toolbar
-needs JavaScript; without it Browse shows non-deprecated entries in the default order and no
-controls.
+- **Search** — every word you type must appear in the plugin's title, name, description,
+  author or category (case-insensitive).
+- **Category** (Browse) — chips with counts; tick several to see any of them. Entries
+  without a `category` are filed under **Other**.
+- **Status** — Installed, Not installed or Update available on Browse; Update available or
+  Up to date on Installed.
+- **State** — Enabled, Disabled or Conflict.
+- **Source** — shown only when plugins come from two or more sources.
+- **Sort** — Last updated, Newly added, Name, Author or Category on Browse; Name, Last
+  updated or Status on Installed. The arrow beside it reverses the order. Entries without
+  the date or author sort last either way; ties sort by title, then name.
+
+A "Showing N of M" line follows the filter, with **Select all shown** and **Clear filters**,
+and "No plugins match." when nothing does. The toolbar needs JavaScript; without it Browse
+shows non-deprecated entries newest update first and no controls.
+
+The Installed page itself never waits on the network: after it loads, the browser asks
+ModMenu for the directory's update versions, dates and sources and marks the rows.
 
 ### Requirement states
 
