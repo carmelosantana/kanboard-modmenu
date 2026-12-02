@@ -55,11 +55,15 @@ class DependencyResolver extends Base
         }
 
         $candidates = [];
-        foreach ([$installedMap, $catalog] as $entries) {
-            $deprecated = PluginManager::normalizeDeprecated(self::entry($entries, $name)['deprecated'] ?? null);
+        foreach (['installed' => $installedMap, 'catalog' => $catalog] as $source => $entries) {
+            $original = self::entry($entries, $name);
+            $deprecated = PluginManager::normalizeDeprecated($original['deprecated'] ?? null);
             $successor = $deprecated['superseded_by'] ?? null;
             if ($successor !== null && ! PluginName::same($successor, $name)) {
                 $candidates[$successor] = true;
+            }
+            if ($source === 'catalog' && $original !== null && empty($original['deprecated'])) {
+                continue;
             }
             foreach ($entries as $candidate => $entry) {
                 if (! PluginName::same((string) $candidate, $name) && self::listsName(PluginManager::normalizeReplaces($entry['replaces'] ?? []), $name)) {

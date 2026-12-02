@@ -73,12 +73,44 @@ class DependencyResolverTest extends Base
         $this->assertSame('Harbor', $c['plugin']);
     }
 
+    public function testCatalogReplacesClaimIsIgnoredWhileTheOriginalIsListed()
+    {
+        $catalog = [
+            'X' => ['version' => '1.0.0', 'download' => 'https://x/x.zip'],
+            'Y' => ['version' => '2.0.0', 'download' => 'https://x/y.zip', 'replaces' => ['X']],
+        ];
+
+        $c = DependencyResolver::classify($this->dep('X', '1.0.0'), [], $catalog);
+
+        $this->assertArrayNotHasKey('satisfied_by', $c);
+        $this->assertSame('X', $c['plugin']);
+        $this->assertSame('https://x/x.zip', $c['download']);
+        $this->assertSame('1.0.0', $c['min_version']);
+    }
+
+    public function testCatalogReplacesClaimIsFollowedWhenTheOriginalIsDeprecatedOrUnlisted()
+    {
+        $replacement = ['Y' => ['version' => '2.0.0', 'download' => 'https://x/y.zip', 'replaces' => ['X']]];
+        $catalogs = [
+            ['X' => ['version' => '1.0.0', 'download' => 'https://x/x.zip', 'deprecated' => true]] + $replacement,
+            $replacement,
+        ];
+
+        foreach ($catalogs as $catalog) {
+            $c = DependencyResolver::classify($this->dep('X', '1.0.0'), [], $catalog);
+
+            $this->assertSame('Y', $c['plugin']);
+            $this->assertSame('Y', $c['satisfied_by']);
+            $this->assertSame('https://x/y.zip', $c['download']);
+        }
+    }
+
     public function testClassifyUsesSuccessorDownloadFromEitherCatalogDeclaration()
     {
         $harbor = ['version' => '2.0.0', 'download' => 'https://x/harbor.zip'];
         $old = ['version' => '1.3.0', 'download' => 'https://x/shadcn.zip'];
         $catalogs = [
-            ['ShadcnTheme' => $old, 'Harbor' => $harbor + ['replaces' => ['ShadcnTheme']]],
+            ['ShadcnTheme' => $old + ['deprecated' => true], 'Harbor' => $harbor + ['replaces' => ['ShadcnTheme']]],
             ['ShadcnTheme' => $old + ['deprecated' => ['superseded_by' => 'Harbor']], 'Harbor' => $harbor],
         ];
         foreach ($catalogs as $catalog) {
