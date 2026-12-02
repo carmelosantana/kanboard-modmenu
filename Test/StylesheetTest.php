@@ -213,4 +213,15 @@ class StylesheetTest extends TestCase
     {
         $this->assertMatchesRegularExpression('/(^|;)\s*height\s*:\s*var\(--modmenu-hero-h,\s*340px\)/', $this->rule('.modmenu-hero'));
     }
+
+    public function testHiddenBadgesStayHiddenDespiteInlineBlock(): void
+    {
+        $this->assertMatchesRegularExpression('/display\s*:\s*none/', $this->rule('.modmenu-badge[hidden]'));
+    }
+
+    // Harbor's record grid is two columns at the same specificity; the row with a checkbox needs three.
+    public function testRowsWithACheckboxOutrankHarborsTwoColumnGrid(): void
+    {
+        $this->assertMatchesRegularExpression('/grid-template-columns\s*:\s*auto minmax\(0, 1fr\) auto/', $this->rule('[data-slot="record-list"].modmenu-cards > .modmenu-card'));
+    }
 }

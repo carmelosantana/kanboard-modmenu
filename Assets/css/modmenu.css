@@ -75,9 +75,10 @@
 [data-slot="record-list"] > .modmenu-card { border: 0; border-radius: 0; margin: 0; }
 /* Without Harbor, keep a divider between rows. */
 :where([data-slot="record-list"] > .modmenu-card + .modmenu-card) { border-top: 1px solid var(--border, #ddd); }
-.modmenu-cards > .modmenu-card { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 0.75rem; align-items: start; }
+[data-slot="record-list"].modmenu-cards > .modmenu-card { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 0.75rem; align-items: start; }
 [data-slot="record-list"] > .modmenu-card > [data-part="actions"] { grid-column: 3; grid-row: 1; justify-content: flex-end; }
 .modmenu-card__check { width: 16px; padding-top: 3px; }
+.modmenu-badge[hidden] { display: none; }
 .modmenu-card__main { min-width: 0; }
 .modmenu-card__main > p { margin: 0.25rem 0 0; }
 .modmenu-select { width: 16px; height: 16px; margin: 0; accent-color: var(--primary, #4a6fa5); }
@@ -93,7 +94,7 @@
 .modmenu-settings .modmenu-updates { border: 0; border-radius: 0; margin: 0; border-bottom: 1px solid var(--border, #ddd); }
 
 /* Toolbar extras: category chips, sort direction, count line. */
-.modmenu-sortgrp { display: flex; }
+.modmenu-toolbar [data-part="control"].modmenu-sortgrp { display: flex; flex-wrap: nowrap; }
 .modmenu-sortgrp select { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .modmenu-dir { border-top-left-radius: 0; border-bottom-left-radius: 0; margin: 0; padding: 0 0.6rem; min-width: 2.25rem; }
 .modmenu-toolbar__chips { flex: 1 0 100%; min-width: 0; }
@@ -141,7 +142,7 @@
 @media (prefers-reduced-motion: reduce) { .modmenu-hero__track, .modmenu-hero__dot { transition: none; } }
 
 @media (max-width: 640px) {
-    .modmenu-cards > .modmenu-card { grid-template-columns: auto minmax(0, 1fr); }
+    [data-slot="record-list"].modmenu-cards > .modmenu-card { grid-template-columns: auto minmax(0, 1fr); }
     [data-slot="record-list"] > .modmenu-card > [data-part="actions"] { grid-column: 2; grid-row: 2; justify-content: flex-start; margin-top: 0.5rem; }
     .modmenu-hero { --modmenu-hero-h: 440px; }
     .modmenu-hero__slide { grid-template-columns: 1fr; grid-template-rows: 214px minmax(0, 1fr); }
