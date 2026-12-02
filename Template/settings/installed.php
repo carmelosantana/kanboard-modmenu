@@ -15,21 +15,50 @@
     <?php endif ?>
 
     <section data-slot="settings-section" data-own-actions>
-        <header><h3><?= t('Installed plugins') ?></h3></header>
+        <header>
+            <h3><?= t('Installed plugins') ?></h3>
+            <?php if ($is_configured): ?>
+                <form class="modmenu-update-all" method="post" action="<?= $this->url->href('ModMenuController', 'updateAll', ['plugin' => 'ModMenu']) ?>" hidden>
+                    <?= $this->form->csrf() ?>
+                    <button type="submit" class="btn btn-blue"><i class="fa fa-refresh" aria-hidden="true"></i> <?= t('Update all') ?> <span class="modmenu-update-all__n"></span></button>
+                </form>
+            <?php endif ?>
+        </header>
         <div data-part="body">
             <?php if (empty($plugins)): ?>
                 <p class="alert"><?= t('No plugins found.') ?></p>
             <?php else: ?>
+                <?= $this->render('ModMenu:settings/toolbar', [
+                    'total' => count($plugins),
+                    'source_dynamic' => true,
+                    'statuses' => ['update' => t('Update available'), 'current' => t('Up to date')],
+                    'sorts' => ['name' => t('Name'), 'updated' => t('Last updated'), 'status' => t('Status')],
+                    'directions' => ['name' => 'asc', 'updated' => 'desc', 'status' => 'asc'],
+                ]) ?>
                 <?php $statusByName = array_column($plugins, 'status', 'name'); ?>
-                <div data-slot="record-list">
+                <div class="modmenu-cards" data-slot="record-list" data-catalog="<?= $this->url->href('ModMenuController', 'installedCatalog', ['plugin' => 'ModMenu']) ?>">
                     <?php foreach ($plugins as $p): ?>
-                        <div class="modmenu-card" data-part="record">
-                            <div>
+                        <?php
+                            $rowTitle = (string) ($p['title'] ?? $p['name']);
+                            $rowSearch = mb_strtolower(implode(' ', array_filter(array_map('strval', [
+                                $rowTitle, $p['name'] ?? '', $p['description'] ?? '', $p['author'] ?? '',
+                            ]), 'strlen')));
+                            $active = $p['status'] === 'active';
+                            $updatable = $active && $p['name'] !== $self_name && $is_configured;
+                        ?>
+                        <div class="modmenu-card" data-part="record" data-title="<?= $this->text->e($rowTitle) ?>" data-name="<?= $this->text->e($p['name']) ?>" data-search="<?= $this->text->e($rowSearch) ?>" data-category="" data-author="<?= $this->text->e((string) ($p['author'] ?? '')) ?>" data-added="" data-updated="" data-status="<?= $active ? 'installed' : 'disabled' ?>" data-state="<?= $active ? 'enabled' : 'disabled' ?>" data-conflict="<?= empty($p['active_conflicts']) ? '0' : '1' ?>" data-source="">
+                            <div class="modmenu-card__check">
+                                <?php if ($updatable): ?>
+                                    <input type="checkbox" class="modmenu-select" name="names[]" value="<?= $this->text->e($p['name']) ?>" form="modmenu-bulk" aria-label="<?= t('Select %s', $this->text->e($rowTitle)) ?>" hidden>
+                                <?php endif ?>
+                            </div>
+                            <div class="modmenu-card__main">
                                 <div data-part="title">
                                     <strong><?= $this->text->e($p['title']) ?></strong>
                                     <span class="modmenu-badge modmenu-badge--<?= $p['status'] === 'disabled' ? 'disabled' : 'installed' ?>">
                                         <?= $p['status'] === 'disabled' ? t('Disabled') : t('Active') ?>
                                     </span>
+                                    <?php if ($updatable): ?><span class="modmenu-badge modmenu-badge--update" data-update-badge data-format="<?= $this->text->e(t('Update to %s', '{v}')) ?>" hidden></span><?php endif ?>
                                 </div>
 
                                 <?php
@@ -111,6 +140,9 @@
                         </div>
                     <?php endforeach ?>
                 </div>
+                <?php if ($is_configured): ?>
+                    <?= $this->render('ModMenu:settings/bulk', ['back' => 'installed', 'label' => t('Update selected')]) ?>
+                <?php endif ?>
             <?php endif ?>
         </div>
     </section>

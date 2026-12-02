@@ -146,4 +146,59 @@ class InstalledTemplateTest extends Base
             rmdir($root);
         }
     }
+
+    // ── Toolbar, bulk update and flat rows ─────────────────────────────────
+
+    private function listing(): string
+    {
+        return $this->container['template']->render('ModMenu:settings/installed', [
+            'tab' => 'installed', 'is_configured' => true, 'not_configured_reason' => '', 'self_name' => 'ModMenu',
+            'self_update_pending' => false, 'plugin_installer_enabled' => true,
+            'plugins' => [
+                ['name' => 'Alpha', 'title' => 'Alpha', 'version' => '1.0.0', 'author' => 'Ann', 'description' => 'First', 'status' => 'active', 'unmet_deps' => [], 'active_conflicts' => []],
+                ['name' => 'Beta', 'title' => 'Beta', 'version' => '1.0.0', 'author' => '', 'description' => '', 'status' => 'disabled', 'unmet_deps' => [], 'active_conflicts' => ['Alpha']],
+                ['name' => 'ModMenu', 'title' => 'ModMenu', 'version' => '1.9.0', 'author' => '', 'description' => '', 'status' => 'active', 'unmet_deps' => [], 'active_conflicts' => []],
+            ],
+        ]);
+    }
+
+    public function testRowsCarryFilterAttributesAndTheCatalogUrl()
+    {
+        $html = $this->listing();
+        $this->assertMatchesRegularExpression('#<div class="modmenu-cards" data-slot="record-list" data-catalog="[^"]*installedCatalog[^"]*">#', $html);
+        $this->assertStringContainsString('<div class="modmenu-card" data-part="record" data-title="Alpha" data-name="Alpha" data-search="alpha alpha first ann" data-category="" data-author="Ann" data-added="" data-updated="" data-status="installed" data-state="enabled" data-conflict="0" data-source="">', $html);
+        $this->assertStringContainsString('data-name="Beta" data-search="beta beta" data-category="" data-author="" data-added="" data-updated="" data-status="disabled" data-state="disabled" data-conflict="1" data-source=""', $html);
+    }
+
+    public function testOnlyActivePluginsOtherThanModMenuGetAHiddenCheckboxAndBadge()
+    {
+        $html = $this->listing();
+        preg_match_all('#<input type="checkbox" class="modmenu-select" name="names\[\]" value="([^"]+)" form="modmenu-bulk" aria-label="Select [^"]+" hidden>#', $html, $m);
+        $this->assertSame(['Alpha'], $m[1]);
+        $this->assertSame(1, substr_count($html, '<span class="modmenu-badge modmenu-badge--update" data-update-badge data-format="Update to {v}" hidden></span>'));
+    }
+
+    public function testToolbarOffersInstalledFiltersAndSorts()
+    {
+        $html = $this->listing();
+        $this->assertMatchesRegularExpression('#<div class="modmenu-toolbar" hidden>#', $html);
+        $this->assertStringNotContainsString('id="modmenu-category"', $html);
+        preg_match('#<select id="modmenu-status"[^>]*>(.*?)</select>#s', $html, $st);
+        preg_match_all('#<option value="([^"]*)"#', $st[1], $vals);
+        $this->assertSame(['all', 'update', 'current'], $vals[1]);
+        preg_match('#<select id="modmenu-sort"[^>]*>(.*?)</select>#s', $html, $so);
+        preg_match_all('#<option value="([^"]*)" data-dir="([^"]*)"#', $so[1], $sorts, PREG_SET_ORDER);
+        $this->assertSame([['name', 'asc'], ['updated', 'desc'], ['status', 'asc']], array_map(fn ($o) => [$o[1], $o[2]], $sorts));
+        // The Source filter is filled by the script once two or more sources are known.
+        $this->assertMatchesRegularExpression('#<div class="modmenu-toolbar__field modmenu-toolbar__field--source"[^>]*hidden>#', $html);
+    }
+
+    public function testUpdateAllAndTheBulkBarPostBackToInstalled()
+    {
+        $html = $this->listing();
+        $this->assertMatchesRegularExpression('#<form class="modmenu-update-all" method="post" action="[^"]*updateAll[^"]*" hidden>#', $html);
+        $this->assertSame(1, preg_match('#<form id="modmenu-bulk"[^>]*>(.*?)</form>#s', $html, $form));
+        $this->assertStringContainsString('<input type="hidden" name="back" value="installed">', $form[1]);
+        $this->assertMatchesRegularExpression('#>\s*Update selected\s*</button>#', $form[1]);
+    }
 }

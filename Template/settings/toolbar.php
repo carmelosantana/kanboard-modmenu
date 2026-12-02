@@ -5,6 +5,7 @@
  * $sorts: value => label, first is the default. $directions: value => default direction.
  * $statuses: value => label for the Status filter. $category_counts: Browse only.
  * $sources: labels; the Source filter shows only when there are two or more.
+ * $source_dynamic: render it hidden anyway, for the script to fill (Installed).
  */
 $categoryCounts = $category_counts ?? null;
 $sourceLabels = $sources ?? [];
@@ -41,10 +42,10 @@ $sourceLabels = $sources ?? [];
             </select>
         </div>
     </div>
-    <?php if (count($sourceLabels) >= 2): ?>
-        <div class="modmenu-toolbar__field" data-slot="setting" data-width="sm" data-stack>
+    <?php if (count($sourceLabels) >= 2 || ! empty($source_dynamic)): ?>
+        <div class="modmenu-toolbar__field modmenu-toolbar__field--source" data-slot="setting" data-width="sm" data-stack<?= count($sourceLabels) >= 2 ? '' : ' hidden' ?>>
             <label for="modmenu-source" class="modmenu-sr-only"><?= t('Source') ?></label>
-        <p class="form-help modmenu-sr-only" data-part="desc" id="modmenu-source-desc"><?= t('Filter by the source that lists the plugin.') ?></p>
+            <p class="form-help modmenu-sr-only" data-part="desc" id="modmenu-source-desc"><?= t('Filter by the source that lists the plugin.') ?></p>
             <div data-part="control">
                 <select id="modmenu-source" aria-describedby="modmenu-source-desc" class="modmenu-toolbar__filter" data-filter="source">
                     <option value="all"><?= t('Any source') ?></option>
