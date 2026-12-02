@@ -50,7 +50,7 @@
 .modmenu-dep--recommended { color: color-mix(in srgb, currentColor 72%, transparent); }
 .modmenu-plan { margin: 8px 0 16px 18px; }
 /* Browse toolbar: rendered [hidden], revealed by modmenu.js; wraps on narrow screens, stacks full width on phones. */
-.modmenu-toolbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.5rem 0.75rem; margin: 0 0 0.75rem; }
+.modmenu-toolbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.5rem 0.75rem; margin: 0 0 0.75rem; min-width: 0; }
 .modmenu-toolbar[hidden] { display: none; }
 .modmenu-toolbar__field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .modmenu-settings .modmenu-toolbar__field[data-slot="setting"] { display: flex; padding: 0; }

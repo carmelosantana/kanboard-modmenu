@@ -174,6 +174,8 @@ class StylesheetTest extends TestCase
     public function testToolbarInputsCannotOverflowThePage()
     {
         $this->assertMatchesRegularExpression('/min-width\s*:\s*0/', $this->rule('.modmenu-toolbar__field'));
+        // The toolbar is a grid item in Harbor's section body: without this, a one-line chip row on phones widens the page.
+        $this->assertMatchesRegularExpression('/min-width\s*:\s*0/', $this->rule('.modmenu-toolbar'));
         $this->assertMatchesRegularExpression('/max-width\s*:\s*100%/', $this->rule('.modmenu-toolbar input, .modmenu-toolbar select'));
     }
 
