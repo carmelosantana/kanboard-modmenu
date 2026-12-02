@@ -1132,4 +1132,13 @@ class DirectoryClientTest extends Base
         $this->assertSame('plugins.example.com', DirectoryClient::sourceLabel('https://plugins.example.com/kb/plugins.json'));
         $this->assertSame('', DirectoryClient::sourceLabel(''));
     }
+
+    /** Kanboard #7348: the same fixture pins the JS order in Test/js/modmenu.test.mjs. */
+    public function testSortPluginsMatchesTheSharedSortParityFixture()
+    {
+        $fixture = json_decode((string) file_get_contents(__DIR__ . '/fixtures/sort-parity.json'), true);
+        foreach ($fixture['expected'] as $order => $names) {
+            $this->assertSame($names, array_column(DirectoryClient::sortPlugins($fixture['plugins'], $order), 'name'), $order);
+        }
+    }
 }

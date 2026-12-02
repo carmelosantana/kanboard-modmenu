@@ -1,0 +1,15 @@
+{
+  "_comment": "One fixture, two sorters: DirectoryClientTest checks DirectoryClient::sortPlugins and Test/js/modmenu.test.mjs checks modmenu.js against the same expected orders (Kanboard #7348).",
+  "plugins": [
+    {"name": "Bravo", "title": "Bravo", "author": "zed", "added": "2026-02-01", "last_updated": "2026-11-30"},
+    {"name": "Alpha", "title": "alpha", "author": "Amy", "added": "2026-03-01", "last_updated": "2026-11-30"},
+    {"name": "Charlie", "title": "Charlie", "author": "", "added": "", "last_updated": "2026-10-01"},
+    {"name": "Delta", "title": "Delta", "author": "amy", "added": "2026-01-01", "last_updated": ""},
+    {"name": "Echo", "title": "Echo", "author": "Bob", "added": "2026-03-01", "last_updated": "2026-12-01"}
+  ],
+  "expected": {
+    "updated": ["Echo", "Alpha", "Bravo", "Charlie", "Delta"],
+    "added": ["Delta", "Bravo", "Alpha", "Echo", "Charlie"],
+    "author": ["Alpha", "Delta", "Echo", "Bravo", "Charlie"]
+  }
+}
