@@ -1215,6 +1215,164 @@ class PluginManagerTest extends Base
         $this->assertSame(['Alpha' => '1.1.0', 'Beta' => '1.0.0', 'Gamma' => '1.1.0'], $versions);
     }
 
+    // ── applySelected: bulk install and update of the plugins the admin ticked ──
+
+    public function testApplySelectedUpdatesOnlyTheTickedPlugins()
+    {
+        $this->seedPlugin($this->active, 'Alpha', '1.0.0');
+        $this->seedPlugin($this->active, 'Beta', '1.0.0');
+        $this->seedPlugin($this->active, 'Gamma', '1.0.0');
+        $this->stubDownloads([
+            'https://x/alpha.zip' => $this->makeZip('Alpha', '1.1.0'),
+            'https://x/beta.zip'  => $this->makeZip('Beta', '1.1.0'),
+            'https://x/gamma.zip' => $this->makeZip('Gamma', '1.1.0'),
+        ]);
+        $catalog = [
+            'Alpha' => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip'],
+            'Beta'  => ['version' => '1.1.0', 'download' => 'https://x/beta.zip'],
+            'Gamma' => ['version' => '1.1.0', 'download' => 'https://x/gamma.zip'],
+        ];
+
+        $result = $this->manager->applySelected(['Gamma', 'Alpha'], $catalog);
+
+        $this->assertSame(['Alpha', 'Gamma'], $result['updated']);
+        $this->assertSame([], $result['installed']);
+        $this->assertSame([], $result['skipped']);
+        $this->assertSame([], $result['failed']);
+        $versions = array_column($this->manager->listInstalled(), 'version', 'name');
+        $this->assertSame(['Alpha' => '1.1.0', 'Beta' => '1.0.0', 'Gamma' => '1.1.0'], $versions);
+    }
+
+    public function testApplySelectedInstallsAndUpdatesInOneRun()
+    {
+        $this->seedPlugin($this->active, 'Alpha', '1.0.0');
+        $this->stubDownloads([
+            'https://x/alpha.zip' => $this->makeZip('Alpha', '1.1.0'),
+            'https://x/beta.zip'  => $this->makeZip('Beta', '2.0.0'),
+        ]);
+        $catalog = [
+            'Alpha' => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip'],
+            'Beta'  => ['version' => '2.0.0', 'download' => 'https://x/beta.zip'],
+        ];
+
+        $result = $this->manager->applySelected(['Beta', 'Alpha'], $catalog);
+
+        $this->assertSame(['Alpha'], $result['updated']);
+        $this->assertSame(['Beta'], $result['installed']);
+        $this->assertDirectoryExists("{$this->active}/Beta");
+    }
+
+    public function testApplySelectedInstallsATickedDependencyBeforeItsDependent()
+    {
+        $this->stubDownloads([
+            'https://x/base.zip'  => $this->makeZip('Base', '1.0.0'),
+            'https://x/child.zip' => $this->makeZip('Child', '1.0.0', null, ['requires' => [['plugin' => 'Base']]]),
+        ]);
+        $catalog = [
+            'Child' => ['version' => '1.0.0', 'download' => 'https://x/child.zip', 'requires' => [['plugin' => 'Base']]],
+            'Base'  => ['version' => '1.0.0', 'download' => 'https://x/base.zip'],
+        ];
+
+        $result = $this->manager->applySelected(['Child', 'Base'], $catalog);
+
+        $this->assertSame(['Base', 'Child'], $result['installed']);
+        $this->assertSame([], $result['skipped']);
+    }
+
+    public function testApplySelectedSkipsAnInstallWhoseRequirementIsNotTicked()
+    {
+        $this->stubDownloads([
+            'https://x/base.zip'  => $this->makeZip('Base', '1.0.0'),
+            'https://x/child.zip' => $this->makeZip('Child', '1.0.0'),
+        ]);
+        $catalog = [
+            'Child' => ['version' => '1.0.0', 'download' => 'https://x/child.zip', 'requires' => [['plugin' => 'Base']]],
+            'Base'  => ['version' => '1.0.0', 'download' => 'https://x/base.zip'],
+        ];
+
+        $result = $this->manager->applySelected(['Child'], $catalog);
+
+        $this->assertSame([], $result['installed']);
+        $this->assertSame(['Child'], array_keys($result['skipped']));
+        $this->assertStringContainsString('Base', $result['skipped']['Child']);
+        $this->assertDirectoryDoesNotExist("{$this->active}/Child");
+        $this->assertDirectoryDoesNotExist("{$this->active}/Base");
+    }
+
+    public function testApplySelectedSkipsAnInstallThatConflictsWithAnActivePlugin()
+    {
+        $this->seedPlugin($this->active, 'OldTheme', '1.0.0');
+        $this->stubDownloads(['https://x/theme.zip' => $this->makeZip('Theme', '1.0.0')]);
+        $catalog = ['Theme' => ['version' => '1.0.0', 'download' => 'https://x/theme.zip', 'conflicts' => ['OldTheme']]];
+
+        $result = $this->manager->applySelected(['Theme'], $catalog);
+
+        $this->assertSame([], $result['installed']);
+        $this->assertStringContainsString('OldTheme', $result['skipped']['Theme']);
+        $this->assertDirectoryDoesNotExist("{$this->active}/Theme");
+        $this->assertDirectoryExists("{$this->active}/OldTheme");
+    }
+
+    public function testApplySelectedSkipsUnlistedMisspelledAndUpToDateNames()
+    {
+        $this->seedPlugin($this->active, 'Alpha', '1.1.0');
+        $this->stubDownloads(['https://x/beta.zip' => $this->makeZip('Beta', '1.0.0')]);
+        $catalog = [
+            'Alpha' => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip'],
+            'Beta'  => ['version' => '1.0.0', 'download' => 'https://x/beta.zip'],
+        ];
+
+        $result = $this->manager->applySelected(['Alpha', 'beta', 'Nope', '../etc', 'Beta', 'Beta'], $catalog);
+
+        $this->assertSame(['Beta'], $result['installed']);
+        $this->assertSame([], $result['updated']);
+        $this->assertSame(['Alpha', 'beta', 'Nope', '../etc'], array_keys($result['skipped']));
+        $this->assertDirectoryExists("{$this->active}/Beta");
+    }
+
+    public function testApplySelectedSkipsACaseVariantOfAPluginWithAnUpdate()
+    {
+        $this->seedPlugin($this->active, 'Alpha', '1.0.0');
+        $this->stubDownloads(['https://x/alpha.zip' => $this->makeZip('Alpha', '1.1.0')]);
+        $catalog = ['Alpha' => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip']];
+
+        $result = $this->manager->applySelected(['ALPHA'], $catalog);
+
+        $this->assertSame([], $result['updated']);
+        $this->assertStringContainsString('"Alpha"', $result['skipped']['ALPHA']);
+    }
+
+    public function testApplySelectedRefusesEverythingWhenNothingIsTicked()
+    {
+        $this->expectException(\Kanboard\Plugin\ModMenu\Exception\ModMenuException::class);
+        $this->manager->applySelected([], ['Alpha' => ['version' => '1.0.0', 'download' => 'https://x/a.zip']]);
+    }
+
+    public function testApplySelectedUpdatesModMenuLast()
+    {
+        $this->seedPlugin($this->active, 'ModMenu', '1.0.0');
+        $this->seedPlugin($this->active, 'Alpha', '1.0.0');
+        $order = [];
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $zips = ['https://x/mm.zip' => $this->makeZip('ModMenu', '1.1.0'), 'https://x/alpha.zip' => $this->makeZip('Alpha', '1.1.0')];
+        $downloader->method('download')->willReturnCallback(function (string $url) use ($zips, &$order): string {
+            $order[] = $url;
+            $path = tempnam($this->root, 'download-');
+            copy($zips[$url], $path);
+            return $path;
+        });
+        $this->manager->setArchiveDownloader($downloader);
+        $catalog = [
+            'ModMenu' => ['version' => '1.1.0', 'download' => 'https://x/mm.zip'],
+            'Alpha'   => ['version' => '1.1.0', 'download' => 'https://x/alpha.zip'],
+        ];
+
+        $result = $this->manager->applySelected(['ModMenu', 'Alpha'], $catalog);
+
+        $this->assertSame(['https://x/alpha.zip', 'https://x/mm.zip'], $order);
+        $this->assertSame(['Alpha', 'ModMenu'], $result['updated']);
+    }
+
     // ── conflict gate helpers ──────────────────────────────────────────────
 
     public function testActiveConflictsAlsoHonoursCatalogDeclaredConflicts()

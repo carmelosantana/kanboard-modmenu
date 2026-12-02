@@ -1217,6 +1217,130 @@ class PluginManager extends Base
     }
 
     /**
+     * Install or update the plugins the admin ticked, in one run. Every name is
+     * re-checked against the catalog and the folders on disk; nothing from the
+     * form decides what happens. Updates run as in updateAll(); installs never
+     * pull in a dependency that was not ticked and never touch a conflict.
+     * ModMenu updates last. Returns ['installed' => [names], 'updated' => [names],
+     * 'skipped' => [name => reason], 'failed' => [name => message]].
+     */
+    public function applySelected(array $names, array $catalog, ?MutationGuard $guard = null): array
+    {
+        if ($names === []) {
+            throw new ModMenuException(t('Select at least one plugin.'));
+        }
+        $this->setCatalog($catalog, $guard ?? $this->guard);
+        $this->guard()->assertCanStart();
+
+        $result = ['installed' => [], 'updated' => [], 'skipped' => [], 'failed' => []];
+        $rows = $this->updateRows($catalog);
+        $available = [];
+        foreach ($rows['available'] as $row) {
+            $available[PluginName::key($row['plugin'])] = $row;
+        }
+        $blocked = [];
+        foreach ($rows['blocked'] as $plugin => $reason) {
+            $blocked[PluginName::key((string) $plugin)] = $reason;
+        }
+        $installedStatus = [];
+        foreach ($this->listInstalled() as $p) {
+            $installedStatus[PluginName::key((string) $p['name'])] = $p['status'];
+        }
+
+        $seen = [];
+        $updateKeys = [];
+        $installs = [];
+        foreach ($names as $raw) {
+            $name = is_string($raw) ? $raw : '';
+            if (isset($seen[$name])) {
+                continue;
+            }
+            $seen[$name] = true;
+            $key = PluginName::key($name);
+            if ($key === null) {
+                $result['skipped'][$name] = t('Not a plugin name.');
+            } elseif (isset($available[$key]) && $available[$key]['plugin'] === $name) {
+                $updateKeys[$key] = true;
+            } elseif (isset($available[$key])) {
+                $result['skipped'][$name] = t(self::LISTED_AS, $available[$key]['plugin'], $name);
+            } elseif (isset($blocked[$key])) {
+                $result['failed'][$name] = $blocked[$key];
+            } elseif (isset($installedStatus[$key])) {
+                $result['skipped'][$name] = $installedStatus[$key] === 'active'
+                    ? t('Already up to date.')
+                    : t('Enable it first to update it.');
+            } elseif (($entry = self::entryIn($catalog, $name)) === null || empty($entry['download'])) {
+                $result['skipped'][$name] = t('Not in the directory.');
+            } elseif (($listed = $this->listedName($name)) !== $name) {
+                $result['skipped'][$name] = t(self::LISTED_AS, $listed, $name);
+            } else {
+                $installs[$name] = $entry;
+            }
+        }
+
+        $selfRow = null;
+        foreach ($rows['available'] as $row) {
+            if (! isset($updateKeys[PluginName::key($row['plugin'])])) {
+                continue;
+            }
+            if ($row['plugin'] === self::SELF) {
+                $selfRow = $row;
+                continue;
+            }
+            $this->applyUpdateRow($row, $result);
+        }
+
+        // A ticked dependency installs before its dependent: repeat passes while one makes progress.
+        do {
+            $progress = false;
+            foreach ($installs as $name => $entry) {
+                $conflicts = $this->activeConflicts($name, $entry['conflicts'] ?? [], $entry['replaces'] ?? []);
+                if ($conflicts !== []) {
+                    $result['skipped'][$name] = t('Conflicts with %s. Install it on its own to choose which to keep.', implode(', ', $conflicts));
+                    unset($installs[$name]);
+                    continue;
+                }
+                $source = ! empty($entry['private']) && is_string($entry['source_id'] ?? null) ? $entry['source_id'] : null;
+                if (! $this->forwardCheck($entry['requires'] ?? [], $catalog, null, $source)['satisfied']) {
+                    continue;
+                }
+                try {
+                    $this->installFromUrl((string) $entry['download'], $name);
+                    $result['installed'][] = $name;
+                } catch (ModMenuException $e) {
+                    $result['failed'][$name] = $e->getMessage();
+                }
+                unset($installs[$name]);
+                $progress = true;
+            }
+        } while ($progress && $installs !== []);
+
+        foreach ($installs as $name => $entry) {
+            $source = ! empty($entry['private']) && is_string($entry['source_id'] ?? null) ? $entry['source_id'] : null;
+            $needs = array_values(array_unique(array_map(
+                static fn (array $step) => (string) $step['plugin'],
+                $this->forwardCheck($entry['requires'] ?? [], $catalog, null, $source)['plan']
+            )));
+            $result['skipped'][$name] = t('Needs %s. Tick it too, or install %s on its own.', implode(', ', $needs), $name);
+        }
+
+        if ($selfRow !== null) {
+            $this->applyUpdateRow($selfRow, $result);
+        }
+        return $result;
+    }
+
+    private function applyUpdateRow(array $row, array &$result): void
+    {
+        try {
+            $this->installFromUrl($row['download'], $row['plugin']);
+            $result['updated'][] = $row['plugin'];
+        } catch (ModMenuException $e) {
+            $result['failed'][$row['plugin']] = $e->getMessage();
+        }
+    }
+
+    /**
      * Warning appended to update flashes: '' when $name has no active
      * conflicts, else "Conflicts with A, B: disable one."
      */
