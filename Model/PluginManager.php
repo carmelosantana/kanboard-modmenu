@@ -852,6 +852,9 @@ class PluginManager extends Base
             }
         }
 
+        if (@lstat($source) !== false && (is_link($destination) || (@lstat($destination) !== false && ! is_dir($destination)))) {
+            throw new ModMenuException(t('Could not restore "%s": %s is in the way. Move it out of the way, then retry.', $name, basename($to) . '/' . $name));
+        }
         if (! is_dir($destination)) {
             if (@lstat($source) === false) {
                 throw new JournalDamaged();

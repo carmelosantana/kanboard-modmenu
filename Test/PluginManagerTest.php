@@ -1433,6 +1433,64 @@ class PluginManagerTest extends Base
         yield 'earlier install without explicit new_copy' => [true];
     }
 
+    /** @dataProvider restoreObstructions */
+    #[\PHPUnit\Framework\Attributes\DataProvider('restoreObstructions')]
+    public function testObstructedRestoreKeepsSourceAndNamesPath(?string $linkTarget, string $toRole, string $relativePath): void
+    {
+        $disabled = $this->root . '/modmenu_disabled';
+        mkdir($disabled);
+        $this->manager->setDirectories($this->active, $disabled);
+        $paths = ['active' => $this->active, 'disabled' => $disabled];
+        $fromRole = $toRole === 'active' ? 'disabled' : 'active';
+        $this->seedPlugin($paths[$fromRole], 'Alpha', '1.0.0');
+        $source = $paths[$fromRole] . '/Alpha';
+        $destination = $paths[$toRole] . '/Alpha';
+        $target = $linkTarget === null ? $destination : $this->root . '/' . $linkTarget;
+        if ($linkTarget === 'directory') {
+            mkdir($target);
+        }
+        $marker = $linkTarget === 'directory' ? $target . '/marker' : $target;
+        file_put_contents($marker, 'obstruction');
+        if ($linkTarget !== null) {
+            $this->assertTrue(symlink($target, $destination));
+        }
+
+        try {
+            $sourceInode = lstat($source)['ino'];
+            $obstructionInode = lstat($destination)['ino'];
+            $dir = $this->recoveryJournalDir();
+            $journal = OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile());
+            $journal->record(['op' => 'move', 'name' => 'Alpha', 'from' => $fromRole, 'to' => $toRole, 'aside' => '0123456789abcdef']);
+            $detail = 'Could not restore "Alpha": ' . $relativePath . ' is in the way. Move it out of the way, then retry.';
+            $expected = ['outcome' => 'rollback_blocked', 'plugins' => ['Alpha'], 'detail' => htmlspecialchars($detail)];
+
+            for ($attempt = 0; $attempt < 2; $attempt++) {
+                $this->manager->recoverInterrupted($recovery);
+                $this->assertSame($expected, $recovery['journals'][$journal->id]);
+                $this->assertFalse($recovery['changed']);
+                $this->assertSame([$journal->id], OperationJournal::pending($dir));
+                clearstatcache(true);
+                $this->assertSame($sourceInode, lstat($source)['ino']);
+                $this->assertSame($obstructionInode, lstat($destination)['ino']);
+                $this->assertSame('obstruction', file_get_contents($marker));
+                if ($linkTarget !== null) {
+                    $this->assertSame($target, readlink($destination));
+                }
+            }
+        } finally {
+            if (is_link($destination)) {
+                unlink($destination);
+            }
+        }
+    }
+
+    public static function restoreObstructions(): iterable
+    {
+        yield 'regular file' => [null, 'active', 'plugins/Alpha'];
+        yield 'symlink to a file' => ['file', 'disabled', 'modmenu_disabled/Alpha'];
+        yield 'symlink to a directory' => ['directory', 'active', 'plugins/Alpha'];
+    }
+
     /** @dataProvider recoveryOutcomes */
     #[\PHPUnit\Framework\Attributes\DataProvider('recoveryOutcomes')]
     public function testRecoveryOutcomesAreDistinct(string $outcome, string $status, array $plugins, string $template): void
@@ -1488,7 +1546,7 @@ class PluginManagerTest extends Base
     {
         yield 'busy' => ['busy', 'busy', ['Alpha', 'Beta'], 'ModMenu is still repairing an interrupted change (Alpha, Beta). Try again in a moment.'];
         yield 'rollback blocked' => ['rollback_blocked', 'blocked', ['Alpha', 'Beta'],
-            "ModMenu couldn't finish rolling back an interrupted change to Alpha, Beta (journal {id}): A copy of \"Alpha\" already exists at the destination. Fix that, then open ModMenu's Installed page to retry."];
+            "ModMenu couldn't finish rolling back an interrupted change to Alpha, Beta (journal {id}): Could not restore \"Alpha\": plugins/Alpha is in the way. Move it out of the way, then retry. Fix that, then open ModMenu's Installed page to retry."];
         yield 'cleanup pending' => ['cleanup_pending', 'complete', ['Alpha', 'Beta'],
             "An interrupted ModMenu change to Alpha, Beta finished, but ModMenu couldn't remove an old copy (journal {id}): Could not discard .modmenu-previous-Alpha. Other plugins can still be changed. ModMenu retries the cleanup on each visit."];
         yield 'damaged' => ['damaged', 'complete', [], 'A damaged ModMenu journal was set aside: {id}'];
@@ -2887,7 +2945,7 @@ class PluginManagerTest extends Base
         } catch (ModMenuException $e) {
             $this->assertSame(
                 "Couldn't install Target, and turning its requirements off again failed. ModMenu will try again on the next change: "
-                . 'Target download failed. A copy of &quot;Beta&quot; already exists at the destination.',
+                . 'Target download failed. Could not restore &quot;Beta&quot;: disabled/Beta is in the way. Move it out of the way, then retry.',
                 $e->getMessage()
             );
             $this->assertSame($cause, $e->getPrevious());
