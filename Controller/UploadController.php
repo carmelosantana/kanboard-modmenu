@@ -23,7 +23,27 @@ class UploadController extends BaseController
 
         if ($this->request->isPost()) {
             $this->checkCSRFForm();
-            $this->handleUpload();
+            $manager = $this->manager();
+            $messages = $manager->recoverInterrupted($recoveryFailed);
+            $notice = '';
+            if ($messages !== []) {
+                $success = $this->flash->getMessage('success');
+                $failure = $this->flash->getMessage('failure');
+                $notice = trim($success . ' ' . $failure . ' ' . implode(' ', $messages));
+                $recoveryFailed = $recoveryFailed || $failure !== '';
+                $this->flash->setMessage($recoveryFailed ? 'failure' : 'success', $notice);
+            }
+
+            [$message, $uploadFailed] = $this->handleUpload($manager);
+            $message = trim($message . ' ' . $notice);
+            if ($uploadFailed || $recoveryFailed) {
+                if ($notice !== '') {
+                    $this->flash->getMessage('success');
+                }
+                $this->flash->failure($message);
+            } else {
+                $this->flash->success($message);
+            }
             $this->response->redirect($this->helper->url->to('ModMenuController', 'show', ['plugin' => 'ModMenu']));
             return;
         }
@@ -36,17 +56,16 @@ class UploadController extends BaseController
         ]));
     }
 
-    private function handleUpload(): void
+    /** @return array{string, bool} The upload message and whether the upload failed. */
+    private function handleUpload(PluginManager $manager): array
     {
         $file = $_FILES['plugin'] ?? null;
 
         if (! is_array($file) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
-            $this->flash->failure(t('No file was uploaded, or the upload failed.'));
-            return;
+            return [t('No file was uploaded, or the upload failed.'), true];
         }
         if (strtolower((string) pathinfo($file['name'], PATHINFO_EXTENSION)) !== 'zip') {
-            $this->flash->failure(t('Please upload a .zip archive.'));
-            return;
+            return [t('Please upload a .zip archive.'), true];
         }
 
         try {
@@ -56,12 +75,12 @@ class UploadController extends BaseController
                 fn () => (new DirectoryClient($this->container))->catalogResult()
             );
             $guard->assertCanStart();
-            $manager = $this->manager()->setCatalog([], $guard);
+            $manager->setCatalog([], $guard);
             $name = $manager->installFromFile($file['tmp_name']);
             $warning = $manager->conflictWarning($name);
-            $this->flash->success(trim(t('Plugin "%s" installed.', $name) . ' ' . $warning));
+            return [trim(t('Plugin "%s" installed.', $name) . ' ' . $warning), false];
         } catch (ModMenuException $e) {
-            $this->flash->failure($e->getMessage());
+            return [$e->getMessage(), true];
         }
     }
 

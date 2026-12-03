@@ -26,6 +26,7 @@ use Kanboard\Plugin\ModMenu\Exception\PrivateStateDamaged;
 class ModMenuController extends BaseController
 {
     private string $recoveryNotice = '';
+    private bool $recoveryFailed = false;
 
     private function requireAdmin(): void
     {
@@ -41,17 +42,17 @@ class ModMenuController extends BaseController
 
     private function recoverAndFlash(PluginManager $manager): void
     {
-        $this->recoveryNotice = implode(' ', $manager->recoverInterrupted());
-        if ($this->recoveryNotice !== '') {
-            // A redirected change can already have an outcome waiting to be displayed.
-            $success = $this->flash->getMessage('success');
-            $failure = $this->flash->getMessage('failure');
-            if ($success === '' && $failure !== '') {
-                $this->flashFailure($failure);
-            } else {
-                $this->flashSuccess($success);
-            }
+        $messages = $manager->recoverInterrupted($failed);
+        if ($messages === []) {
+            return;
         }
+
+        // Kanboard renders a single alert. Keep both pending messages in it.
+        $success = $this->flash->getMessage('success');
+        $failure = $this->flash->getMessage('failure');
+        $this->recoveryNotice = trim($success . ' ' . $failure . ' ' . implode(' ', $messages));
+        $this->recoveryFailed = $failed || $failure !== '';
+        $this->flashResult('', false);
     }
 
     private function recoverBeforeChange(): void
@@ -63,16 +64,25 @@ class ModMenuController extends BaseController
 
     private function flashSuccess(string $message): void
     {
-        $this->flash->success(trim($message . ' ' . $this->recoveryNotice));
+        $this->flashResult($message, false);
     }
 
     private function flashFailure(string $message): void
     {
-        if ($this->recoveryNotice !== '') {
-            // Kanboard displays just one flash and gives success precedence.
-            $this->flash->getMessage('success');
+        $this->flashResult($message, true);
+    }
+
+    private function flashResult(string $message, bool $failed): void
+    {
+        $text = trim($message . ' ' . $this->recoveryNotice);
+        if ($failed || $this->recoveryFailed) {
+            if ($this->recoveryNotice !== '') {
+                $this->flash->getMessage('success');
+            }
+            $this->flash->failure($text);
+        } else {
+            $this->flash->success($text);
         }
-        $this->flash->failure(trim($message . ' ' . $this->recoveryNotice));
     }
 
     private function backToInstalled()

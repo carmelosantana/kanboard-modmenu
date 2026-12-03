@@ -223,14 +223,16 @@ final class OperationJournal
         if (! is_string($name) || PluginName::key($name) === null) {
             return false;
         }
+        $isSelf = PluginName::same($name, PluginManager::SELF);
 
         return match ($op) {
             'remove_copy' => self::hasKeys($step, ['activated', 'name', 'op', 'role'])
-                && self::isRole($step['role']) && is_bool($step['activated']),
+                && $step['role'] === 'disabled' && ! $isSelf && is_bool($step['activated']),
             'restore_previous' => self::hasKeys($step, ['name', 'op', 'parked'])
                 && self::isId($step['parked']),
             'move' => self::hasKeys($step, ['from', 'name', 'op', 'to'])
-                && self::isRole($step['from']) && self::isRole($step['to']),
+                && self::isRole($step['from']) && self::isRole($step['to'])
+                && (! $isSelf || $step['to'] === 'active'),
             'finalize' => self::hasKeys($step, ['name', 'op', 'version'])
                 && is_string($step['version']) && preg_match('/\A[0-9A-Za-z.+-]{1,32}\z/', $step['version']) === 1,
             default => false,

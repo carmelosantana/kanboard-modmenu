@@ -955,7 +955,7 @@ class PluginManagerTest extends Base
     }
 
     /** @dataProvider interruptedSteps */
-    public function testRecoveryUndoesEachStepFromEitherState(string $op, bool $done): void
+    public function testRecoveryUndoesEachStepFromEitherState(string $op, bool $done, string $copyRole = 'disabled'): void
     {
         $dir = $this->recoveryJournalDir();
         $previous = '.modmenu-previous-Alpha';
@@ -969,7 +969,7 @@ class PluginManagerTest extends Base
 
         // Include the gap after activation and before remove_copy is updated.
         if ($op === 'remove_copy' && $done) {
-            $this->seedPlugin($this->active, 'Alpha', '2.0.0');
+            $this->seedPlugin($copyRole === 'active' ? $this->active : $this->disabled, 'Alpha', '2.0.0');
         } elseif ($op === 'move' || $op === 'restore_previous' || $op === 'finalize') {
             $original = $op === 'move' && $done ? $this->disabled : $this->active;
             $this->seedPlugin($original, 'Alpha', $op === 'restore_previous' && $done ? '2.0.0' : '1.0.0');
@@ -1001,6 +1001,7 @@ class PluginManagerTest extends Base
             yield "$op pending" => [$op, false];
             yield "$op applied" => [$op, true];
         }
+        yield 'remove_copy activated before recording' => ['remove_copy', true, 'active'];
     }
 
     private function recoveryJournalDir(): string
@@ -1104,6 +1105,23 @@ class PluginManagerTest extends Base
         $this->assertDirectoryDoesNotExist($this->active . '/Alpha');
     }
 
+    public function testInterruptedMoveWithNonDirectoryDestinationIsQuarantined(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $obstruction = $this->active . '/Alpha';
+        file_put_contents($obstruction, 'keep');
+        OperationJournal::begin($dir, ['Alpha'])
+            ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active']);
+        [$id] = OperationJournal::pending($dir);
+
+        $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted());
+        $this->assertSame([], OperationJournal::pending($dir));
+        $this->assertFileExists($dir . '/' . $id . '.invalid');
+        $this->assertSame('keep', file_get_contents($obstruction));
+        $this->assertDirectoryDoesNotExist($this->disabled . '/Alpha');
+        $this->assertSame([], $this->manager->recoverInterrupted());
+    }
+
     public function testCommittedJournalIsFinishedNotUndone(): void
     {
         $dir = $this->recoveryJournalDir();
@@ -1116,7 +1134,7 @@ class PluginManagerTest extends Base
         $journal->record(['op' => 'finalize', 'name' => 'Beta', 'version' => '3.0.0']);
         $journal->record(['op' => 'commit']);
 
-        $this->manager->recoverInterrupted();
+        $this->assertSame(['An interrupted ModMenu change was finished: Alpha, Beta.'], $this->manager->recoverInterrupted());
         $this->assertDirectoryDoesNotExist($this->active . '/.modmenu-previous-Alpha');
         $this->assertSame(['Alpha' => '2.0.0', 'Beta' => '3.0.0'], array_map(
             static fn (array $plugin): string => $plugin['version'],

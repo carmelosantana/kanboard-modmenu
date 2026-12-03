@@ -394,9 +394,13 @@ class PluginManager extends Base
             : '';
     }
 
-    /** @return list<string> Recovery notices for the current request. */
-    public function recoverInterrupted(): array
+    /**
+     * @param bool|null $failed Receives whether recovery encountered an error to report.
+     * @return list<string> Recovery notices for the current request.
+     */
+    public function recoverInterrupted(?bool &$failed = null): array
     {
+        $failed = false;
         $dir = OperationJournal::defaultDir($this->container);
         $damaged = static fn () => new JournalDamaged();
         $lockFailed = static fn () => new ModMenuException(t('ModMenu could not lock its operation journal for recovery.'));
@@ -415,7 +419,7 @@ class PluginManager extends Base
 
                 $messages = [];
                 foreach (OperationJournal::pending($dir) as $id) {
-                    $message = $this->recoverJournal($dir, $id);
+                    $message = $this->recoverJournal($dir, $id, $failed);
                     if ($message !== null) {
                         $messages[] = $message;
                     }
@@ -426,11 +430,12 @@ class PluginManager extends Base
                 fclose($lock);
             }
         } catch (ModMenuException $e) {
+            $failed = true;
             return [$e->getMessage()];
         }
     }
 
-    private function recoverJournal(string $dir, string $id): ?string
+    private function recoverJournal(string $dir, string $id, bool &$failed): ?string
     {
         $path = $dir . '/' . $id . '.json';
         $names = '';
@@ -476,6 +481,7 @@ class PluginManager extends Base
                 return null;
             }
 
+            $failed = true;
             return @rename($path, $dir . '/' . $id . '.invalid')
                 ? t('A damaged ModMenu journal was set aside: %s', $id)
                 : t('ModMenu could not set aside a damaged operation journal: %s', $id);
@@ -484,9 +490,11 @@ class PluginManager extends Base
                 return null;
             }
 
-            return $committed
-                ? t('An interrupted ModMenu change finished. ModMenu will retry cleanup on the next visit or change: %s', $names)
-                : e("Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: %s", $names);
+            if ($committed) {
+                return t('An interrupted ModMenu change finished. ModMenu will retry cleanup on the next visit or change: %s', $names);
+            }
+            $failed = true;
+            return e("Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: %s", $names);
         }
     }
 
@@ -574,11 +582,10 @@ class PluginManager extends Base
                 return;
             case 'remove_copy':
                 $name = $step['name'];
-                $dir = $dirs[$step['role']];
+                $dir = $dirs['disabled'];
                 $path = $dir . '/' . $name;
                 // The worker can stop after enabling the copy but before updating the record.
-                if ($step['role'] === 'disabled' && is_dir($dirs['active'] . '/' . $name)
-                    && ($step['activated'] || ! file_exists($path))) {
+                if (is_dir($dirs['active'] . '/' . $name) && ($step['activated'] || ! file_exists($path))) {
                     $this->move($name, $dirs['active'], $dir);
                 }
                 if (file_exists($path) || is_link($path)) {
@@ -592,12 +599,15 @@ class PluginManager extends Base
                 $name = $step['name'];
                 $from = $dirs[$step['from']];
                 $to = $dirs[$step['to']];
-                if (is_dir($to . '/' . $name)) {
+                $destination = $to . '/' . $name;
+                if (is_dir($destination)) {
                     return;
                 }
                 // A fresh install might never have reached disk, or a prior undo removed it.
-                if (@lstat($from . '/' . $name) !== false || @lstat($to . '/' . $name) !== false) {
+                if (@lstat($from . '/' . $name) !== false) {
                     $this->move($name, $from, $to);
+                } elseif (@lstat($destination) !== false) {
+                    throw new JournalDamaged();
                 }
                 return;
             case 'finalize':

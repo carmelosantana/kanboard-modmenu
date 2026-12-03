@@ -4,6 +4,7 @@ require_once 'tests/units/Base.php';
 
 use KanboardTests\units\Base;
 use Kanboard\Plugin\ModMenu\Controller\ModMenuController;
+use Kanboard\Plugin\ModMenu\Controller\UploadController;
 use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
 use Kanboard\Plugin\ModMenu\Model\ArchiveDownloader;
 use Kanboard\Plugin\ModMenu\Model\GithubUrl;
@@ -13,6 +14,7 @@ use Kanboard\Plugin\ModMenu\Model\PluginManager;
 use Kanboard\Plugin\ModMenu\Model\SourceRepository;
 use Kanboard\Core\Http\Request;
 use Kanboard\Core\Controller\AccessForbiddenException;
+use Kanboard\Core\Session\FlashMessage;
 
 /** Controller under test with the manager and catalog swapped for fakes. */
 class FlowTestController extends ModMenuController
@@ -446,6 +448,23 @@ class ControllerFlowTest extends Base
         $this->assertSame('disabled', $installed['ShadcnTheme']['status']);
     }
 
+    public function testRunMigrateFlashesTheCleanupWarningWithSuccess(): void
+    {
+        $warning = 'The migration finished. ModMenu will retry cleanup on the next visit or change.';
+        $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['migrationCleanupWarning'])->getMock();
+        $manager->expects($this->once())->method('migrationCleanupWarning')->willReturn($warning);
+        $this->migrationFixture('Harbor', [], $manager);
+        $digest = $this->confirmMigration($manager);
+        $this->post(['name' => 'ShadcnTheme', 'plan_digest' => $digest]);
+
+        $this->controller($manager)->runMigrate();
+
+        $this->assertSame([
+            'success' => 'Migrated ShadcnTheme to Harbor. ShadcnTheme stays installed but disabled. ' . $warning,
+        ], $this->flashes);
+    }
+
     public function testRunMigratePromptsToResolveSuccessorRequirementsAndContinuesAfterConfirmation()
     {
         $manager = $this->migrationFixture('Harbor', ['requires' => [['plugin' => 'Foundation']]]);
@@ -701,9 +720,9 @@ class ControllerFlowTest extends Base
 
     // ── Installed tab: requirement states ─────────────────────────────────
 
-    private function interruptedChangeFixture(): PluginManager
+    private function interruptedChangeFixture(?PluginManager $manager = null): PluginManager
     {
-        $manager = $this->migrationFixture();
+        $manager = $this->migrationFixture(manager: $manager);
         $root = $this->migrationFixtureRoot;
         $this->container['modMenuPrivateStateDir'] = $root . '/state';
         mkdir($root . '/state', 0700);
@@ -726,6 +745,50 @@ class ControllerFlowTest extends Base
         $this->assertSame('active', $manager->installedMap()['ShadcnTheme']['status']);
         $this->assertSame([], OperationJournal::pending(OperationJournal::defaultDir($this->container)));
         $this->assertContains('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes);
+    }
+
+    /** @dataProvider recoveryFlashCases */
+    public function testShowPreservesPendingFlashes(string $state, string $previousFailure, bool $expectFailure): void
+    {
+        $manager = $this->interruptedChangeFixture();
+        $dir = OperationJournal::defaultDir($this->container);
+        [$id] = OperationJournal::pending($dir);
+        $notice = match ($state) {
+            'damaged' => 'A damaged ModMenu journal was set aside: ' . $id,
+            'blocked' => "Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: ShadcnTheme",
+            default => 'An interrupted ModMenu change was rolled back: ShadcnTheme.',
+        };
+        if ($state === 'damaged') {
+            file_put_contents($dir . '/' . $id . '.json', '{');
+        } elseif ($state === 'blocked') {
+            file_put_contents($this->migrationFixtureRoot . '/active/ShadcnTheme', 'keep');
+        }
+        $flash = new FlashMessage($this->container);
+        $this->container['flash'] = $flash;
+        $flash->success('Previous change succeeded.');
+        if ($previousFailure !== '') {
+            $flash->failure($previousFailure);
+        }
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET']);
+
+        $this->controller($manager)->show();
+
+        $class = $expectFailure ? 'alert-error' : 'alert-success';
+        $this->assertSame(1, preg_match('/<div class="alert ' . $class . '[^"]*">([^<]+)<\/div>/', $this->bodies[0], $alert));
+        $message = html_entity_decode($alert[1], ENT_QUOTES);
+        $this->assertStringContainsString('Previous change succeeded.', $message);
+        $this->assertStringContainsString($notice, $message);
+        if ($previousFailure !== '') {
+            $this->assertStringContainsString($previousFailure, $message);
+        }
+    }
+
+    public static function recoveryFlashCases(): iterable
+    {
+        yield 'rollback and pending success' => ['rolled back', '', false];
+        yield 'rollback and both pending flashes' => ['rolled back', 'Previous change failed.', true];
+        yield 'damaged journal and pending success' => ['damaged', '', true];
+        yield 'failed rollback and both pending flashes' => ['blocked', 'Previous change failed.', true];
     }
 
     public function testDirectoryRecoversBeforeFetching(): void
@@ -758,6 +821,44 @@ class ControllerFlowTest extends Base
         $this->assertSame([], OperationJournal::pending(OperationJournal::defaultDir($this->container)));
         $this->assertStringContainsString('Plugin disabled.', $this->flashes['success']);
         $this->assertStringContainsString('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes['success']);
+    }
+
+    public function testUploadRecoversAfterCsrfAndBeforeInstalling(): void
+    {
+        $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['installFromFile'])->getMock();
+        $this->interruptedChangeFixture($manager);
+        $dir = OperationJournal::defaultDir($this->container);
+        $controller = $this->getMockBuilder(UploadController::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['manager'])->getMock();
+        $controller->method('manager')->willReturn($manager);
+        $manager->expects($this->once())->method('installFromFile')->willReturnCallback(function () use ($manager, $dir) {
+            $this->assertSame('active', $manager->installedMap()['ShadcnTheme']['status']);
+            $this->assertSame([], OperationJournal::pending($dir));
+            return 'Alpha';
+        });
+
+        $files = $_FILES;
+        $_FILES = ['plugin' => ['name' => 'Alpha.zip', 'error' => UPLOAD_ERR_OK, 'tmp_name' => 'unused']];
+        try {
+            $this->post(['csrf_token' => 'bad']);
+            try {
+                $controller->upload();
+                $this->fail('Expected an invalid CSRF token to block the upload.');
+            } catch (AccessForbiddenException) {
+                $this->assertCount(1, OperationJournal::pending($dir));
+                $this->assertSame([], $this->flashes);
+            }
+
+            $this->post([]);
+            $controller->upload();
+        } finally {
+            $_FILES = $files;
+        }
+
+        $this->assertSame([
+            'success' => 'Plugin &quot;Alpha&quot; installed. An interrupted ModMenu change was rolled back: ShadcnTheme.',
+        ], $this->flashes);
     }
 
     public function testInvalidCsrfDoesNotRecoverOnPost(): void
