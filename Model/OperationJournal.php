@@ -536,8 +536,10 @@ class OperationJournal
         $isSelf = PluginName::same($name, PluginManager::SELF);
 
         return match ($op) {
-            'remove_copy' => self::hasKeys($step, ['activated', 'name', 'op', 'role'])
-                && $step['role'] === 'disabled' && ! $isSelf && is_bool($step['activated']),
+            'remove_copy' => ! $isSelf && ($legacy
+                ? self::hasKeys($step, ['activated', 'name', 'op', 'role'])
+                : self::hasKeys($step, ['activated', 'aside', 'name', 'op', 'role']) && self::isId($step['aside']))
+                && $step['role'] === 'disabled' && is_bool($step['activated']),
             'restore_previous' => self::hasKeys($step, ['name', 'op', 'parked'])
                 && ! $isSelf && self::isId($step['parked']),
             'repair_swap' => self::hasKeys($step, ['name', 'op']) && ! $isSelf,

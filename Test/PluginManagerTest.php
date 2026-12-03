@@ -948,6 +948,7 @@ class PluginManagerTest extends Base
                 case 'remove_copy':
                     $this->assertSame('disabled', $step['role']);
                     $this->assertFalse($step['activated']);
+                    $this->assertMatchesRegularExpression('/\A[0-9a-f]{16}\z/', $step['aside'] ?? '');
                     $this->assertDirectoryDoesNotExist($paths[$step['role']] . '/' . $step['name']);
                     break;
                 case 'move':
@@ -991,7 +992,7 @@ class PluginManagerTest extends Base
         $previous = '.modmenu-previous-Alpha';
         $step = ['op' => $op] + match ($op) {
             'rmdir_if_empty' => ['role' => 'disabled'],
-            'remove_copy' => ['name' => 'Alpha', 'role' => 'disabled', 'activated' => false],
+            'remove_copy' => ['name' => 'Alpha', 'role' => 'disabled', 'activated' => false, 'aside' => '0123456789abcdef'],
             'restore_previous' => ['name' => 'Alpha', 'parked' => '0123456789abcdef'],
             'move' => ['name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef'],
             'finalize' => ['name' => 'Alpha', 'copy' => str_repeat('a', 64)],
@@ -1309,6 +1310,39 @@ class PluginManagerTest extends Base
         $this->assertSame([], OperationJournal::pending($this->recoveryJournalDir()));
     }
 
+    public function testImportedLegacyRemoveCopyRollsBack(): void
+    {
+        $legacyDir = $this->legacyJournalDir();
+        $this->seedPlugin($this->active, 'Alpha', '2.0.0');
+        $legacy = OperationJournalV3::begin($legacyDir, ['Alpha'], $this->journalKeyFile());
+        $legacy->record(['op' => 'remove_copy', 'name' => 'Alpha', 'role' => 'disabled', 'activated' => true]);
+        [$id] = OperationJournalV3::pending($legacyDir);
+
+        $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['renameDir'])->getMock();
+        $manager->setDirectories($this->active, $this->disabled);
+        $source = $this->active . '/Alpha';
+        $destination = $this->disabled . '/Alpha';
+        $manager->expects($this->exactly(2))->method('renameDir')->willReturnCallback(
+            function (string $from, string $to) use ($source, $destination): bool {
+                $this->assertSame($source, $from);
+                if ($to === $destination) {
+                    return false;
+                }
+                $this->assertSame($this->active, dirname($to));
+                $this->assertMatchesRegularExpression('/\A\.modmenu-move-[0-9a-f]{16}\z/', basename($to));
+                return rename($from, $to);
+            }
+        );
+
+        $manager->recoverInterrupted($recovery);
+        $this->assertSame('rolled_back', $recovery['journals'][$id]['outcome']);
+        $this->assertDirectoryDoesNotExist($source);
+        $this->assertDirectoryDoesNotExist($destination);
+        $this->assertSame([], glob($this->active . '/.modmenu-move-*'));
+        $this->assertLegacyJournalRetired($legacyDir, $id);
+    }
+
     /** @dataProvider legacyFinalizeVersions */
     public function testImportedLegacyFinalizeUsesVersion(string $version, string $outcome): void
     {
@@ -1346,6 +1380,102 @@ class PluginManagerTest extends Base
         $this->assertFileDoesNotExist($legacyDir . '/' . $id . '.json');
         $this->assertSame([], glob($legacyDir . '/*'));
         $this->assertSame($pending, OperationJournal::pending($this->recoveryJournalDir()));
+    }
+
+    public function testRemoveCopyUndoParksUnderRecordedAside(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $aside = '0123456789abcdef';
+        $source = $this->active . '/Alpha';
+        $destination = $this->disabled . '/Alpha';
+        $parked = $this->active . '/.modmenu-move-' . $aside;
+        $this->seedPlugin($this->active, 'Alpha', '2.0.0');
+        OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile())->record(
+            ['op' => 'remove_copy', 'name' => 'Alpha', 'role' => 'disabled', 'activated' => true, 'aside' => $aside]
+        );
+        [$id] = OperationJournal::pending($dir);
+
+        $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['renameDir'])->getMock();
+        $manager->setDirectories($this->active, $this->disabled);
+        $manager->expects($this->exactly(2))->method('renameDir')->willReturnCallback(
+            function (string $from, string $to) use ($source, $destination, $parked): bool {
+                $this->assertSame($source, $from);
+                if ($to === $destination) {
+                    return false;
+                }
+                $this->assertSame($parked, $to);
+                return rename($from, $to);
+            }
+        );
+
+        $manager->recoverInterrupted($recovery);
+        $this->assertSame('rolled_back', $recovery['journals'][$id]['outcome']);
+        $this->assertDirectoryDoesNotExist($source);
+        $this->assertDirectoryDoesNotExist($destination);
+        $this->assertDirectoryDoesNotExist($parked);
+    }
+
+    /** @dataProvider removeCopyPublishStates */
+    #[\PHPUnit\Framework\Attributes\DataProvider('removeCopyPublishStates')]
+    public function testRecordedAsideIsRemovedOnlyAfterPublish(bool $published): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $aside = '0123456789abcdef';
+        $parked = $this->active . '/.modmenu-move-' . $aside;
+        $unrecorded = $this->active . '/.modmenu-move-fedcba9876543210';
+        $destination = $this->disabled . '/Alpha';
+        $this->seedPlugin($this->active, basename($unrecorded), '1.0.0');
+        if ($published) {
+            mkdir($parked); // Cleanup can already have removed part of the parked tree.
+            $this->seedPlugin($this->disabled, 'Alpha', '2.0.0');
+        } else {
+            $this->seedPlugin($this->active, basename($parked), '2.0.0');
+            file_put_contents($parked . '/parked-only', 'original');
+        }
+        OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile())->record(
+            ['op' => 'remove_copy', 'name' => 'Alpha', 'role' => 'disabled', 'activated' => true, 'aside' => $aside]
+        );
+        [$id] = OperationJournal::pending($dir);
+
+        if (! $published) {
+            // An obstructed publish must leave the only intact copy parked for a retry.
+            file_put_contents($destination, 'obstruction');
+            $this->manager->recoverInterrupted($recovery);
+            $this->assertSame('rollback_blocked', $recovery['journals'][$id]['outcome']);
+            $this->assertSame('original', file_get_contents($parked . '/parked-only'));
+            $this->assertSame('obstruction', file_get_contents($destination));
+            unlink($destination);
+        }
+
+        $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['removeTree'])->getMock();
+        $manager->setDirectories($this->active, $this->disabled);
+        $manager->method('removeTree')->willReturnCallback(
+            function (string $path) use ($published, $parked, $destination): bool {
+                if ($path === $parked || $path === $destination) {
+                    $this->assertFileExists($destination . '/plugin.json');
+                    if (! $published) {
+                        $this->assertSame('original', file_get_contents($destination . '/parked-only'));
+                    }
+                }
+                $this->rrmdir($path);
+                return true;
+            }
+        );
+
+        $manager->recoverInterrupted($recovery);
+        $this->assertSame('rolled_back', $recovery['journals'][$id]['outcome']);
+        $this->assertSame([], OperationJournal::pending($dir));
+        $this->assertDirectoryDoesNotExist($destination);
+        $this->assertDirectoryDoesNotExist($parked);
+        $this->assertFileExists($unrecorded . '/plugin.json');
+    }
+
+    public static function removeCopyPublishStates(): iterable
+    {
+        yield 'before publishing' => [false];
+        yield 'after publishing' => [true];
     }
 
     /** @dataProvider migrationMoveDirections */
@@ -1451,7 +1581,7 @@ class PluginManagerTest extends Base
         $dir = $this->recoveryJournalDir();
         $journal = OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile());
         if ($earlierInstall) {
-            $journal->record(['op' => 'remove_copy', 'name' => 'Alpha', 'role' => 'disabled', 'activated' => false]);
+            $journal->record(['op' => 'remove_copy', 'name' => 'Alpha', 'role' => 'disabled', 'activated' => false, 'aside' => '0123456789abcdef']);
         }
         $journal->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'active', 'to' => 'disabled', 'aside' => '0123456789abcdef']);
         [$id] = OperationJournal::pending($dir);
@@ -1592,7 +1722,7 @@ class PluginManagerTest extends Base
         $journal = OperationJournal::load($dir, $id, $this->journalKeyFile());
         // A previous recovery already moved Alpha back and removed the freshly installed Beta.
         rename($this->disabled . '/Alpha', $this->active . '/Alpha');
-        $journal->record(['op' => 'remove_copy', 'name' => 'Beta', 'role' => 'disabled', 'activated' => false]);
+        $journal->record(['op' => 'remove_copy', 'name' => 'Beta', 'role' => 'disabled', 'activated' => false, 'aside' => '0123456789abcdef']);
         $journal->record(['op' => 'move', 'name' => 'Beta', 'from' => 'active', 'to' => 'disabled', 'aside' => 'fedcba9876543210', 'new_copy' => true]);
 
         $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted());
@@ -1663,7 +1793,7 @@ class PluginManagerTest extends Base
         $dir = $this->journalInterruptedMove();
         [$id] = OperationJournal::pending($dir);
         $journal = OperationJournal::load($dir, $id, $this->journalKeyFile());
-        $remove = ['op' => 'remove_copy', 'name' => 'Beta', 'role' => 'disabled', 'activated' => false];
+        $remove = ['op' => 'remove_copy', 'name' => 'Beta', 'role' => 'disabled', 'activated' => false, 'aside' => '0123456789abcdef'];
         if ($moveFirst) {
             $move = $journal->steps()[0];
             $journal->update(0, $remove);
@@ -1702,7 +1832,7 @@ class PluginManagerTest extends Base
         $journal = OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile());
         if ($from === null) {
             $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
-            $journal->record(['op' => 'remove_copy', 'name' => 'Alpha', 'role' => 'disabled', 'activated' => false]);
+            $journal->record(['op' => 'remove_copy', 'name' => 'Alpha', 'role' => 'disabled', 'activated' => false, 'aside' => '0123456789abcdef']);
         } else {
             $this->seedPlugin($this->$from, 'Alpha', '1.0.0');
             $journal->record(['op' => 'move', 'name' => 'Alpha', 'from' => $from, 'to' => $to, 'aside' => '0123456789abcdef']);
@@ -1727,7 +1857,7 @@ class PluginManagerTest extends Base
     {
         $dir = $this->recoveryJournalDir();
         $journal = OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile());
-        $journal->record(['op' => 'remove_copy', 'name' => 'Alpha', 'role' => 'disabled', 'activated' => false]);
+        $journal->record(['op' => 'remove_copy', 'name' => 'Alpha', 'role' => 'disabled', 'activated' => false, 'aside' => '0123456789abcdef']);
         $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
         $path = $this->disabled . '/Alpha';
         $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
@@ -1761,7 +1891,7 @@ class PluginManagerTest extends Base
         [$id] = OperationJournal::pending($dir);
         $path = $dir . '/' . $id . '.php';
         $data = json_decode(substr(file_get_contents($path), strlen("<?php exit; ?>\n")), true, flags: JSON_THROW_ON_ERROR);
-        $data['steps'][] = ['op' => 'remove_copy', 'name' => '../Alpha', 'role' => 'disabled', 'activated' => false];
+        $data['steps'][] = ['op' => 'remove_copy', 'name' => '../Alpha', 'role' => 'disabled', 'activated' => false, 'aside' => '0123456789abcdef'];
         file_put_contents($path, "<?php exit; ?>\n" . json_encode($data, JSON_THROW_ON_ERROR));
 
         $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted());

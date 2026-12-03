@@ -791,12 +791,19 @@ class PluginManager extends Base
                 return;
             case 'remove_copy':
                 $name = $step['name'];
+                $from = $dirs['active'];
                 $dir = $dirs['disabled'];
                 $path = $dir . '/' . $name;
+                $asideId = $step['aside'] ?? null;
+                $aside = $asideId === null ? null : $from . self::MOVE_ASIDE_PREFIX . $asideId;
                 // The worker can stop after enabling the copy but before updating the record.
-                if (is_dir($dirs['active'] . '/' . $name) && ($step['activated'] || ! file_exists($path))) {
-                    // The fallback parks the disposable copy under its parent with a fresh .modmenu-move-<id> name for cleanup.
-                    $this->move($name, $dirs['active'], $dir);
+                if ((is_dir($from . '/' . $name) && ($step['activated'] || ! file_exists($path)))
+                    || ($aside !== null && @lstat($aside) !== false && (! is_dir($path) || is_link($path)))) {
+                    $this->move($name, $from, $dir, $asideId);
+                }
+                // Retire the aside while the published copy still proves the move completed.
+                if ($aside !== null && @lstat($aside) !== false) {
+                    $this->removePluginCopy($name, $aside, $cleanupFailed);
                 }
                 if (file_exists($path) || is_link($path)) {
                     $this->removePluginCopy($name, $path, $cleanupFailed);
@@ -1223,7 +1230,13 @@ class PluginManager extends Base
                     $this->beforeCommit($name);
                     if ($installDisabled) {
                         if ($journal !== null) {
-                            $this->recordStep($journal, ['op' => 'remove_copy', 'name' => $name, 'role' => 'disabled', 'activated' => false]);
+                            $this->recordStep($journal, [
+                                'op' => 'remove_copy',
+                                'name' => $name,
+                                'role' => 'disabled',
+                                'activated' => false,
+                                'aside' => bin2hex(random_bytes(8)),
+                            ]);
                         }
                         if (! @rename($staged, $destination . '/' . $name)) {
                             throw new ModMenuException(t('Could not move the new %s into place.', $name));
@@ -1476,8 +1489,13 @@ class PluginManager extends Base
         $this->guardName($name);
         $src = $from . '/' . $name;
         $dst = $to . '/' . $name;
+        $aside = $asideId === null ? null : $from . self::MOVE_ASIDE_PREFIX . $asideId;
+        $parkedSource = $aside !== null && @lstat($src) === false && @lstat($aside) !== false;
 
-        if (! is_dir($src)) {
+        if ($parkedSource && (is_link($aside) || ! is_dir($aside))) {
+            throw new JournalDamaged();
+        }
+        if (! $parkedSource && ! is_dir($src)) {
             throw new ModMenuException(t('Plugin "%s" was not found.', $name));
         }
         if (! is_dir($to) && ! mkdir($to, 0755, true)) {
@@ -1486,7 +1504,7 @@ class PluginManager extends Base
         if (file_exists($dst)) {
             throw new ModMenuException(t('A copy of "%s" already exists at the destination.', $name));
         }
-        if ($this->renameDir($src, $dst)) {
+        if (! $parkedSource && $this->renameDir($src, $dst)) {
             return;
         }
 
@@ -1495,14 +1513,19 @@ class PluginManager extends Base
         // of the original or leave both copies visible to the plugin manager.
         $staging = (new PluginSwap($to))->createStaging();
         $staged = $staging . '/' . $name;
-        $aside = $from . self::MOVE_ASIDE_PREFIX . ($asideId ?? bin2hex(random_bytes(8)));
+        $aside ??= $from . self::MOVE_ASIDE_PREFIX . bin2hex(random_bytes(8));
         try {
-            if (@lstat($aside) === false && $this->copyTree($src, $staged) && $this->renameDir($src, $aside)) {
+            // On replay the source is already parked. Keep it there until publication succeeds.
+            if (($parkedSource || @lstat($aside) === false)
+                && $this->copyTree($parkedSource ? $aside : $src, $staged)
+                && ($parkedSource || $this->renameDir($src, $aside))) {
                 if (! file_exists($dst) && ! is_link($dst) && @rename($staged, $dst)) {
-                    PluginSwap::removeTree($aside);
+                    if (! $parkedSource) {
+                        PluginSwap::removeTree($aside);
+                    }
                     return;
                 }
-                if (! @rename($aside, $src)) {
+                if (! $parkedSource && ! @rename($aside, $src)) {
                     throw new ModMenuException(t('Could not restore "%s". Its original folder is at %s.', $name, $aside));
                 }
             }

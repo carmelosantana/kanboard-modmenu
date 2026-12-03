@@ -41,7 +41,8 @@ class OperationJournalTest extends TestCase
     private const GUARD = "<?php exit; ?>\n";
     private const ID = '0123456789abcdef';
     private const LOCKS = ['Legacy', 'Successor'];
-    private const REMOVE = ['op' => 'remove_copy', 'name' => 'Successor', 'role' => 'disabled', 'activated' => false];
+    private const LEGACY_REMOVE = ['op' => 'remove_copy', 'name' => 'Successor', 'role' => 'disabled', 'activated' => false];
+    private const REMOVE = self::LEGACY_REMOVE + ['aside' => self::ID];
     private const FINALIZE = ['op' => 'finalize', 'name' => 'Successor'];
     private const COMMIT = ['op' => 'commit'];
 
@@ -144,7 +145,7 @@ class OperationJournalTest extends TestCase
     public function testV3DocumentAtV4PathIsDamaged(): void
     {
         $legacy = OperationJournalV3::begin($this->root, self::LOCKS, $this->keyFile);
-        $legacy->record(self::REMOVE);
+        $legacy->record(self::LEGACY_REMOVE);
         [$id] = OperationJournalV3::pending($this->root);
         mkdir($this->dir, 0700, true);
         file_put_contents($this->dir.'/'.$id.'.php', self::GUARD.file_get_contents($this->root.'/'.$id.'.json'));
@@ -154,10 +155,19 @@ class OperationJournalTest extends TestCase
         OperationJournal::load($this->dir, $id, $this->keyFile);
     }
 
+    public function testLegacyRemoveCopyWithoutAsideSurvivesAdoption(): void
+    {
+        $this->writeFixtureKey();
+        OperationJournal::adopt($this->dir, self::ID, self::LOCKS, [self::LEGACY_REMOVE], $this->keyFile);
+
+        $journal = OperationJournal::load($this->dir, self::ID, $this->keyFile);
+        $this->assertTrue($journal->legacy);
+        $this->assertSame([self::LEGACY_REMOVE], $journal->steps());
+    }
+
     public function testSignatureCoversLegacyFlag(): void
     {
-        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
-        $journal->record(self::REMOVE);
+        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         [$id] = OperationJournal::pending($this->dir);
         $file = $this->dir.'/'.$id.'.php';
         $document = json_decode(substr(file_get_contents($file), strlen(self::GUARD)), true, flags: JSON_THROW_ON_ERROR);
@@ -346,6 +356,8 @@ class OperationJournalTest extends TestCase
             'disable ModMenu' => ['op' => 'move', 'name' => 'modMENU', 'from' => 'active', 'to' => 'disabled', 'aside' => $id],
             'extra field' => self::REMOVE + ['path' => '/tmp/foreign'],
             'missing field' => ['op' => 'remove_copy', 'role' => 'disabled', 'name' => 'Successor'],
+            'missing remove aside id' => self::LEGACY_REMOVE,
+            'invalid remove aside id' => ['aside' => '../other'] + self::REMOVE,
             'non-boolean activated' => ['activated' => 0] + self::REMOVE,
             'absolute activated' => ['activated' => '/tmp/foreign'] + self::REMOVE,
             'absolute move source' => ['op' => 'move', 'name' => 'Legacy', 'from' => '/tmp', 'to' => 'active', 'aside' => $id],
@@ -386,6 +398,7 @@ class OperationJournalTest extends TestCase
         [$id] = OperationJournal::pending($this->dir);
         $journal->record(self::REMOVE);
         $this->assertRejected(fn () => $journal->record(['role' => '/tmp'] + self::REMOVE));
+        $this->assertRejected(fn () => $journal->record(self::LEGACY_REMOVE));
         $this->assertRejected(fn () => $journal->update(1, self::REMOVE));
         $this->assertRejected(fn () => $journal->update(0, ['path' => '/tmp'] + self::REMOVE));
         $this->assertSame([self::REMOVE], $journal->steps());
