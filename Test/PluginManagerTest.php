@@ -1834,22 +1834,66 @@ class PluginManagerTest extends Base
         $this->assertDirectoryDoesNotExist("{$this->active}/Harbor");
     }
 
-    private function installWithRequirements(): array
+    private function installWithRequirements(bool $targetAvailable = false): array
     {
         $alphaUrl = 'https://x/alpha.zip';
         $targetUrl = 'https://x/target.zip';
         $alpha = $this->makeZip('Alpha', '2.0.0');
         $this->seedPlugin($this->disabled, 'Beta', '1.0.0');
-        $this->stubDownloads([$alphaUrl => $alpha]);
+        $target = $targetAvailable ? $this->makeZip('Target', '1.0.0') : null;
+        $this->stubDownloads([$alphaUrl => $alpha, $targetUrl => $target]);
         $this->manager->setCatalog([
             'Alpha' => ['name' => 'Alpha', 'download' => $alphaUrl, 'sha256' => hash_file('sha256', $alpha)],
-            'Target' => ['name' => 'Target', 'download' => $targetUrl, 'sha256' => str_repeat('0', 64)],
+            'Target' => ['name' => 'Target', 'download' => $targetUrl, 'sha256' => $target === null ? str_repeat('0', 64) : hash_file('sha256', $target)],
         ]);
 
         return [$targetUrl, [
             ['plugin' => 'Alpha', 'action' => 'install', 'download' => $alphaUrl],
             ['plugin' => 'Beta', 'action' => 'enable'],
         ], $alpha];
+    }
+
+    public function testSuccessfulInstallLeavesNoJournal(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        [$url, $plan] = $this->installWithRequirements(targetAvailable: true);
+
+        $this->manager->resolveAndActivate('Target', 'install', $url, $plan);
+
+        $this->assertSame(
+            ['Alpha' => 'active', 'Beta' => 'active', 'Target' => 'active'],
+            array_column($this->manager->listInstalled(), 'status', 'name')
+        );
+        $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public function testCommittedInstallJournalIsFinishedNotUndone(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $manager = new MigrationTestPluginManager($this->container);
+        $this->manager = $manager->setDirectories($this->active, $this->disabled);
+        [$url, $plan] = $this->installWithRequirements(targetAvailable: true);
+        $interrupted = new RuntimeException('Worker stopped after the commit.');
+        $manager->onJournalRecorded = static function (array $step) use ($interrupted): void {
+            if ($step['op'] === 'commit') {
+                throw $interrupted;
+            }
+        };
+
+        $caught = null;
+        try {
+            $manager->resolveAndActivate('Target', 'install', $url, $plan);
+        } catch (RuntimeException $e) {
+            $caught = $e;
+        }
+        $this->assertSame($interrupted, $caught, 'Expected the worker to stop before closing the committed journal.');
+
+        $this->assertSame(['An interrupted ModMenu change was finished: Target, Alpha, Beta.'], $manager->recoverInterrupted());
+        $this->assertSame(
+            ['Alpha' => 'active', 'Beta' => 'active', 'Target' => 'active'],
+            array_column($manager->listInstalled(), 'status', 'name')
+        );
+        $this->assertSame([], OperationJournal::pending($dir));
     }
 
     public function testFailedInstallDisablesTheRequirementsItInstalled(): void
@@ -1889,6 +1933,45 @@ class PluginManagerTest extends Base
         $this->assertSame('2.0.0', $installed['Alpha']['version']);
         $this->assertSame('active', $installed['Alpha']['status']);
         $this->assertSame('disabled', $installed['Beta']['status']);
+        $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public function testFailedInstallContinuesRollbackWhenAnUndoFails(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        [$url, $plan, $alpha] = $this->installWithRequirements();
+        $blocked = $this->disabled . '/Beta';
+        $cause = new ModMenuException('Target download failed.');
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $downloader->method('download')->willReturnCallback(static function (string $download) use ($url, $alpha, $blocked, $cause): string {
+            if ($download !== $url) {
+                return $alpha;
+            }
+
+            touch($blocked);
+            throw $cause;
+        });
+        $this->manager->setArchiveDownloader($downloader);
+
+        try {
+            $this->manager->resolveAndActivate('Target', 'install', $url, $plan);
+            $this->fail('Expected the target download to fail.');
+        } catch (ModMenuException $e) {
+            $this->assertSame(
+                "Couldn't install Target, and turning its requirements off again failed. ModMenu will try again on the next change: "
+                . 'Target download failed. A copy of &quot;Beta&quot; already exists at the destination.',
+                $e->getMessage()
+            );
+            $this->assertSame($cause, $e->getPrevious());
+        }
+
+        $this->assertCount(1, OperationJournal::pending($dir));
+        $this->assertFileExists($this->disabled . '/Alpha/Plugin.php');
+        $this->assertDirectoryExists($this->active . '/Beta');
+
+        unlink($blocked);
+        $this->assertSame(['An interrupted ModMenu change was rolled back: Target, Alpha, Beta.'], $this->manager->recoverInterrupted());
+        $this->assertFileExists($this->disabled . '/Beta/Plugin.php');
         $this->assertSame([], OperationJournal::pending($dir));
     }
 
@@ -1954,6 +2037,29 @@ class PluginManagerTest extends Base
             ['Alpha' => 'disabled', 'Beta' => 'disabled', 'Target' => 'disabled'],
             array_column($this->manager->listInstalled(), 'status', 'name')
         );
+        $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public function testFailedConflictInstallRemovesTheDisabledDirectoryItCreated(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        rmdir($this->disabled);
+        $this->seedPlugin($this->active, 'Rival', '1.0.0');
+        $url = 'https://x/target.zip';
+        $this->stubDownloads([]);
+        $this->manager->setCatalog([
+            'Target' => ['name' => 'Target', 'download' => $url, 'sha256' => str_repeat('0', 64)],
+        ]);
+
+        try {
+            $this->manager->resolveConflictsAndActivate('Target', 'install', $url, [], ['Rival']);
+            $this->fail('Expected the target download to fail.');
+        } catch (ModMenuException $e) {
+            $this->assertStringContainsString('Unable to download the plugin archive.', $e->getMessage());
+        }
+
+        $this->assertDirectoryExists($this->active . '/Rival');
+        $this->assertDirectoryDoesNotExist($this->disabled);
         $this->assertSame([], OperationJournal::pending($dir));
     }
 

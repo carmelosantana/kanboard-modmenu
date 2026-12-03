@@ -552,7 +552,7 @@ class PluginManager extends Base
         return OperationJournal::begin(OperationJournal::defaultDir($this->container), array_values($lockNames));
     }
 
-    /** Test seam after an undo record is durable and before changing the plugin folders. */
+    /** Test seam after a journal record is durable. */
     protected function journalRecorded(array $step): void
     {
     }
@@ -1748,6 +1748,10 @@ class PluginManager extends Base
 
         $journal = $this->beginJournal([$name, ...self::planPlugins($plan), ...$conflicts]);
         try {
+            if (! is_dir($this->disabledDir())) {
+                // A conflict move or undo may create this directory.
+                $this->recordStep($journal, ['op' => 'rmdir_if_empty', 'role' => 'disabled']);
+            }
             foreach ($conflicts as $other) {
                 $this->recordStep($journal, ['op' => 'move', 'name' => $other, 'from' => 'disabled', 'to' => 'active']);
                 $this->disable($other);
@@ -1763,28 +1767,39 @@ class PluginManager extends Base
             $journal->record(['op' => 'commit']);
         } catch (\Throwable $cause) {
             $errors = [$cause instanceof ModMenuException ? $cause->getMessage() : htmlspecialchars($cause->getMessage())];
-            $rolledBack = false;
-            try {
-                foreach (array_reverse($journal->steps()) as $step) {
+            foreach (array_reverse($journal->steps()) as $step) {
+                try {
                     $this->undoStep($step);
+                } catch (\Throwable $rollbackError) {
+                    $errors[] = $rollbackError instanceof ModMenuException ? $rollbackError->getMessage() : htmlspecialchars($rollbackError->getMessage());
                 }
-                $rolledBack = true;
-                $journal->close();
-            } catch (\Throwable $rollbackError) {
-                $errors[] = $rollbackError instanceof ModMenuException ? $rollbackError->getMessage() : htmlspecialchars($rollbackError->getMessage());
             }
 
+            if (count($errors) > 1) {
+                $details = implode(' ', $errors);
+                $message = $action === 'install'
+                    ? e("Couldn't install %s, and turning its requirements off again failed. ModMenu will try again on the next change: %s", htmlspecialchars($name), $details)
+                    : e("Couldn't enable %s, and rolling back the change failed. ModMenu will try again on the next change: %s", htmlspecialchars($name), $details);
+                throw new ModMenuException($message, 0, $cause);
+            }
+
+            try {
+                $journal->close();
+            } catch (\Throwable $closeError) {
+                $errors[] = $closeError instanceof ModMenuException ? $closeError->getMessage() : htmlspecialchars($closeError->getMessage());
+            }
             if ($action !== 'install' && count($errors) === 1) {
                 throw $cause;
             }
-            $message = match (true) {
-                ! $rolledBack => e("Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: %s", htmlspecialchars($name)),
-                $action === 'install' => e("Couldn't install %s. The requirements it added were turned off again.", htmlspecialchars($name)),
-                default => '',
-            };
-            throw new ModMenuException(trim($message . ' ' . implode(' ', $errors)), 0, $cause);
+
+            $details = implode(' ', $errors);
+            $message = $action === 'install'
+                ? e("Couldn't install %s. The requirements it added were turned off again.", htmlspecialchars($name)) . ' ' . $details
+                : $details;
+            throw new ModMenuException($message, 0, $cause);
         }
 
+        $this->journalRecorded(['op' => 'commit']);
         try {
             $journal->close();
         } catch (ModMenuException) {
