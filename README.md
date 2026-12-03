@@ -166,6 +166,19 @@ stays installed but disabled.
 Deprecated plugins are hidden from **Browse** by default. Enter the exact plugin
 folder name in search to show its card and install it.
 
+## Recovering interrupted changes
+
+ModMenu saves recovery records to disk before changing plugins during a migration
+or an install that resolves requirements or conflicts. After an interruption, open
+**Installed** or **Browse**, or make another ModMenu change to trigger recovery.
+ModMenu reports when it rolls back a change or finishes cleanup for a completed
+change. If recovery cannot finish, it keeps the record and retries on a later
+visit or change.
+
+If an install fails, ModMenu disables the requirements it installed or enabled and
+keeps their files. Requirements it updated keep the newer version. ModMenu also
+re-enables any conflicting plugins it disabled for the install.
+
 ## Self-update
 
 ModMenu updates itself the same way it updates any other plugin: **Browse → Update**
@@ -220,10 +233,10 @@ changed. Update bind-mounted plugins on the host.
 Kanboard has its own built-in plugin installer, switched on by `PLUGIN_INSTALLER` in
 `config.php`. It is `false` by default, and many hosted boards leave it off.
 
-ModMenu does not read that setting. It is a separate installer for administrators:
-it keeps working while the plugins folder is writable and the PHP `zip` extension is
-loaded, and every action is admin-only and CSRF-protected. When `PLUGIN_INSTALLER` is
-off, the Installed tab shows a short note saying so, so the two are not confused.
+ModMenu is a separate installer for administrators. It works with either setting
+when the plugins folder is writable and PHP's `zip` extension is loaded. Installed
+and Browse show a warning when the built-in installer is enabled. ModMenu's locks
+cover only its own changes, so use one installer at a time.
 
 ---
 
@@ -279,7 +292,9 @@ shown as a source error naming the plugin.
 
 ### `plugins.json` field reference
 
-Each entry in the JSON array is an object. All fields are optional except `name`.
+Each entry in the JSON array is an object and must have a `name`. Entries offered
+for installation or update also need a `download` URL and its `sha256` checksum.
+Uploads and **Install from URL** accept archives without a directory checksum.
 
 | Field | Type | Description |
 |---|---|---|
@@ -294,7 +309,7 @@ Each entry in the JSON array is an object. All fields are optional except `name`
 | `kanboard_version` (or `compatible_version`) | string | Minimum Kanboard version (e.g. `">=1.2.47"`). Checked against the plugin's own `plugin.json` on install and update: an incompatible plugin is refused. |
 | `homepage` | string | URL to the plugin's home page or repository. |
 | `download` | string | URL to the `.zip` archive. ModMenu downloads this URL when the admin clicks Install or Update. |
-| `sha256` | string | 64-digit hexadecimal SHA-256 of the `download` archive. If present, the archive must match it before installation. Optional in public directories, required in a private one. |
+| `sha256` | string | **Required for installs and updates.** The 64-digit hexadecimal SHA-256 of the `download` archive. ModMenu checks the archive against this value before installing it from any public or private directory. |
 | `screenshots` | array | List of screenshot URLs (or paths relative to the `plugins.json` URL). Displayed as thumbnails in the Browse tab. |
 | `requires` | array | Hard dependencies — dep objects `{ "plugin": "Name", "min_version": "1.1.0" }`. ModMenu blocks activation until each is installed, active, and ≥ `min_version`, offering a one-click resolve. Reverse-protected: a required plugin can't be disabled/removed while an active dependent needs it. |
 | `recommends` | array | Soft dependencies — same dep-object shape plus an optional `"reason"`. Non-blocking: ModMenu shows a "works better with" hint and a one-click install, but activation proceeds without them. |
@@ -317,7 +332,8 @@ A plugin declares dependencies on other plugins in its own `plugin.json` (author
 - **`conflicts`** asks before enable/install: "X conflicts with A, B. Disable them and continue?" Confirm disables them and carries on (dependency resolution included); Cancel leaves X inactive. Either side can declare the conflict, and for an install the directory entry's `conflicts` count too. Updates of already-active plugins are not gated; the Installed and Browse tabs flag active pairs.
 - All three are optional and backward-compatible — a plugin without them behaves exactly as before.
 
-Example:
+Replace the `sha256` placeholder in this example with the hash of the exact ZIP
+served by the `download` URL.
 
 ```json
 [
@@ -333,6 +349,7 @@ Example:
     "compatible_version": ">=1.2.47",
     "homepage": "https://github.com/carmelosantana/BulkProjectDelete",
     "download": "https://github.com/carmelosantana/BulkProjectDelete/archive/refs/heads/main.zip",
+    "sha256": "<64-digit SHA-256 of the download ZIP>",
     "screenshots": ["screenshots/list.png"]
   }
 ]
@@ -353,9 +370,9 @@ With no private source configured, ModMenu works exactly as before.
 ### Setting one up
 
 1. **Create the private directory.** Make a private GitHub repository holding a
-   `plugins.json` in the [usual format](#pluginsjson-field-reference), with two extra rules
-   for its entries:
-   - `sha256` is required.
+   `plugins.json` in the [usual format](#pluginsjson-field-reference):
+   - Run `sha256sum Plugin-x.y.z.zip` on the release ZIP and copy the 64-character
+     hash into the entry's `sha256` field. Update the hash whenever the archive changes.
    - `download` must be a release asset on `github.com` in the same owner as the
      directory repository:
      `https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>.zip`.
@@ -435,11 +452,10 @@ repositories. If you suspect it leaked, revoke it on GitHub and make a new one.
 
 ### What the checksum proves
 
-A private entry's `sha256` catches a corrupted or swapped download. It is not a
-signature: anyone who can edit the private directory can change both the download URL and
-the checksum, so the directory repository and the token's scope are what you are
-trusting. Treat release tags as fixed; if you re-upload an asset under the same tag, its
-checksum no longer matches until you update the directory.
+A directory entry's `sha256` checks that the download matches the archive listed
+in the directory. Anyone who can edit the directory can replace both the download
+URL and the checksum, so use directories you trust. If you re-upload an asset
+under the same tag, update the checksum in the directory.
 
 ### Damaged state
 

@@ -5,6 +5,33 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## 1.10.0 — Unreleased
+
+### Changed
+
+- A directory plugin's replacement claim can redirect a requirement only if the original directory entry is deprecated or absent.
+- Directory installs and updates require a matching SHA-256 checksum from public and private sources. An entry without a checksum can no longer be installed.
+- If ModMenu cannot delete a plugin copy during cleanup, it tries to move the copy to a hidden trash folder.
+- Installed reuses catalog data in the same browser tab for up to 10 minutes while the installed plugin names, versions, and states stay the same.
+- The plugin now reports version 1.10.0. The README explains recovery and directory checksums.
+
+### Security and reliability
+
+- Download tests pin HTTPS, proxy and redirect restrictions, DNS pinning, timeouts, and verbose logging settings.
+- ModMenu saves recovery records to disk so it can resume recovery after a restart.
+- Migrate records how to undo each change before making it.
+- ModMenu recovers interrupted migrations and dependency-assisted installs the next time an administrator opens Installed or Browse, or makes a change.
+- A failed install disables requirements it installed or enabled, keeps newer copies of requirements it updated, and re-enables any conflicts it disabled.
+- ModMenu refuses an install or update step whose plugin is absent from the directory under the expected name before making any changes.
+- ModMenu refuses an update step if the plugin is no longer installed and reports “The dependency plan changed; try again.”
+- Installed and Browse warn when Kanboard's built-in plugin installer is enabled because ModMenu's locks cover only its own changes.
+
+### Before release
+
+- The public directory needs a SHA-256 checksum for HelloHarmozi before 1.10.0 ships.
+
+---
+
 ## 1.9.0 — 2026-12-02
 
 ### Added
