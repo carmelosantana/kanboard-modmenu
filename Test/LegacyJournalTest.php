@@ -82,6 +82,37 @@ class LegacyJournalTest extends TestCase
         $this->assertSame([], OperationJournal::pending($this->journalDir));
     }
 
+    public function testAdoptFallsBackWithoutHardLinks(): void
+    {
+        $journalClass = new class extends OperationJournal {
+            public function __construct()
+            {
+            }
+
+            protected static function linkSnapshot(string $temp, string $path): bool
+            {
+                return false;
+            }
+        };
+        $id = $this->beginLegacyMove();
+        mkdir(dirname($this->journalDir), 0700);
+        $lock = fopen(dirname($this->journalDir).'/recover.lock', 'x');
+        chmod(dirname($this->journalDir).'/recover.lock', 0600);
+        $steps = [['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']];
+        try {
+            $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
+            $journalClass::adopt($this->journalDir, $id, ['Alpha'], $steps, $this->keyFile);
+            $journalClass::adopt($this->journalDir, $id, ['Alpha'], [], $this->keyFile);
+        } finally {
+            fclose($lock);
+        }
+
+        $journal = OperationJournal::load($this->journalDir, $id, $this->keyFile);
+        $this->assertTrue($journal->legacy);
+        $this->assertSame($steps, $journal->steps());
+        $this->assertSame([], glob($this->journalDir.'/*.tmp'));
+    }
+
     private function beginLegacyMove(): string
     {
         $previous = OperationJournalV3::pending($this->legacyDir);

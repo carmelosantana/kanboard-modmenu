@@ -45,20 +45,18 @@ class ModMenuController extends BaseController
     {
         $messages = $manager->recoverInterrupted($recovery);
         $this->recoveryChanged = $recovery['changed'] ?? false;
-        $blocked = $beforeChange ? PluginManager::recoveryBlockMessage($recovery) : '';
-        if ($blocked !== '') {
-            $messages[] = $blocked;
-        }
+        $blocked = ($recovery['status'] ?? 'complete') !== 'complete';
 
         if ($messages !== []) {
             // Kanboard renders a single alert. Keep both pending messages in it.
             $success = $this->flash->getMessage('success');
             $failure = $this->flash->getMessage('failure');
             $this->recoveryNotice = trim($success . ' ' . $failure . ' ' . implode(' ', $messages));
-            $this->recoveryFailed = $blocked !== '' || ($recovery['status'] ?? null) === 'failed' || $failure !== '';
+            $this->recoveryFailed = $blocked || $failure !== ''
+                || array_any($recovery['journals'] ?? [], static fn (array $journal): bool => $journal['outcome'] === 'damaged');
             $this->flashResult('', false);
         }
-        return $blocked === '';
+        return ! $beforeChange || ! $blocked;
     }
 
     /**

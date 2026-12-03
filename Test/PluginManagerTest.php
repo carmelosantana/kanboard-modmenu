@@ -1071,7 +1071,7 @@ class PluginManagerTest extends Base
         $stateEntries = is_dir($stateDir) ? scandir($stateDir) : null;
 
         $this->assertSame([], $this->manager->recoverInterrupted($recovery));
-        $this->assertSame(['status' => 'complete', 'plugins' => [], 'changed' => false], $recovery);
+        $this->assertSame(['status' => 'complete', 'journals' => [], 'changed' => false, 'cleanup_failed' => []], $recovery);
         $this->assertSame($entries, scandir($this->active));
         $this->assertSame($stateEntries, is_dir($stateDir) ? scandir($stateDir) : null);
     }
@@ -1150,6 +1150,84 @@ class PluginManagerTest extends Base
         $this->assertLegacyJournalRetired($legacyDir, $id);
     }
 
+    public function testDamagedV4AtImportedIdIsStuckNotSilent(): void
+    {
+        $dir = $this->journalInterruptedMove();
+        $legacyDir = $this->legacyJournalDir();
+        OperationJournalV3::begin($legacyDir, ['Beta'], $this->journalKeyFile());
+        [$id] = OperationJournalV3::pending($legacyDir);
+        $path = $dir . '/' . $id . '.php';
+        file_put_contents($path, "<?php exit; ?>\n{");
+        chmod($path, 0600);
+
+        $messages = $this->manager->recoverInterrupted($recovery);
+
+        $message = "ModMenu couldn't set aside the damaged journal $id. Move .modmenu-state/journal/$id.php out of the plugins folder, then reload.";
+        $this->assertSame('damaged_stuck', $recovery['journals'][$id]['outcome'] ?? null);
+        $this->assertSame('blocked', $recovery['status']);
+        $this->assertContains(htmlspecialchars($message), $messages);
+        $this->assertContains('An interrupted ModMenu change was rolled back: Alpha, Beta.', $messages);
+        $this->assertSame([$id], OperationJournal::pending($dir));
+        $this->assertFileExists($legacyDir . '/' . $id . '.json');
+        $this->assertFileExists($this->active . '/.modmenu-journal-open-' . $id . '.php');
+    }
+
+    public function testMarkerlessV3JsonIsQuarantinedThroughRecovery(): void
+    {
+        $legacyDir = $this->legacyJournalDir();
+        $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
+        OperationJournalV3::begin($legacyDir, ['Alpha'], $this->journalKeyFile())
+            ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
+        [$id] = OperationJournalV3::pending($legacyDir);
+        unlink($this->active . '/.modmenu-journal-open-' . $id . '.php');
+        $this->assertDirectoryDoesNotExist(dirname($this->recoveryJournalDir()));
+
+        $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted($recovery));
+        $this->assertSame('damaged', $recovery['journals'][$id]['outcome'] ?? null);
+        $this->assertSame('complete', $recovery['status']);
+        $this->assertFileDoesNotExist($legacyDir . '/' . $id . '.json');
+        $this->assertFileExists($legacyDir . '/' . $id . '.invalid');
+        $this->assertDirectoryExists($this->disabled . '/Alpha');
+        $this->assertDirectoryDoesNotExist($this->active . '/Alpha');
+    }
+
+    /** @dataProvider unsafeJournalFolders */
+    #[\PHPUnit\Framework\Attributes\DataProvider('unsafeJournalFolders')]
+    public function testUnsafeJournalFolderNamesItsPath(string $role, bool $symlink): void
+    {
+        [$path, $relative] = match ($role) {
+            'legacy' => [$this->legacyJournalDir(), 'modmenu/journal'],
+            'state' => [dirname($this->recoveryJournalDir()), '.modmenu-state'],
+            'journal' => [$this->recoveryJournalDir(), '.modmenu-state/journal'],
+        };
+        if ($role === 'journal') {
+            mkdir(dirname($path), 0700);
+        }
+        mkdir($path, $symlink ? 0700 : 0755);
+        if ($symlink) {
+            rename($path, $path . '-original');
+            symlink($path . '-original', $path);
+        }
+        try {
+            $messages = $this->manager->recoverInterrupted($recovery);
+            $this->assertSame('blocked', $recovery['status']);
+            $this->assertStringContainsString($relative, implode(' ', $messages));
+            $this->assertStringNotContainsString($this->root, implode(' ', $messages));
+        } finally {
+            if ($symlink) {
+                unlink($path);
+            }
+        }
+    }
+
+    public static function unsafeJournalFolders(): iterable
+    {
+        foreach (['legacy', 'state', 'journal'] as $role) {
+            yield "$role with open permissions" => [$role, false];
+            yield "$role as symlink" => [$role, true];
+        }
+    }
+
     public function testV3MarkerPathDirectoryIsReportedStuck(): void
     {
         $legacyDir = $this->legacyJournalDir();
@@ -1159,9 +1237,11 @@ class PluginManagerTest extends Base
         unlink($marker);
         mkdir($marker, 0700);
 
-        $this->manager->recoverInterrupted($recovery);
+        $messages = $this->manager->recoverInterrupted($recovery);
 
-        $this->assertSame('failed', $recovery['status']);
+        $this->assertSame('blocked', $recovery['status']);
+        $this->assertSame('damaged_stuck', $recovery['journals'][$id]['outcome']);
+        $this->assertSame([htmlspecialchars("ModMenu couldn't set aside the damaged journal $id. Move " . basename($marker) . ' out of the plugins folder, then reload.')], $messages);
         $this->assertDirectoryExists($marker);
         $this->assertFileExists($legacyDir . '/' . $id . '.json');
         $this->assertSame([], OperationJournal::pending($this->recoveryJournalDir()));
@@ -1307,7 +1387,10 @@ class PluginManagerTest extends Base
         [$id] = OperationJournal::pending($dir);
 
         $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted($recovery));
-        $this->assertSame(['status' => 'failed', 'plugins' => ['Alpha'], 'changed' => false], $recovery);
+        $this->assertSame('complete', $recovery['status']);
+        $this->assertSame('damaged', $recovery['journals'][$id]['outcome']);
+        $this->assertSame(['Alpha'], $recovery['journals'][$id]['plugins']);
+        $this->assertFalse($recovery['changed']);
         $this->assertFileExists($dir . '/' . $id . '.invalid.php');
         $this->assertSame([], OperationJournal::pending($dir));
     }
@@ -1316,6 +1399,80 @@ class PluginManagerTest extends Base
     {
         yield 'no earlier install' => [false];
         yield 'earlier install without explicit new_copy' => [true];
+    }
+
+    /** @dataProvider recoveryOutcomes */
+    #[\PHPUnit\Framework\Attributes\DataProvider('recoveryOutcomes')]
+    public function testRecoveryOutcomesAreDistinct(string $outcome, string $status, array $plugins, string $template): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $key = $this->journalKeyFile();
+        $manager = $this->manager;
+        $lock = $outcome === 'busy' ? (new ReflectionMethod(PluginManager::class, 'acquirePluginLock'))->invoke($manager, 'Alpha') : null;
+        $journal = OperationJournal::begin($dir, ['Alpha', 'Beta'], $key);
+        $id = $journal->id;
+        if ($outcome === 'rollback_blocked') {
+            $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
+            touch($this->active . '/Alpha');
+            $journal->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
+        } elseif ($outcome === 'cleanup_pending') {
+            $this->seedPlugin($this->active, 'Alpha', '2.0.0');
+            $this->seedPlugin($this->active, '.modmenu-previous-Alpha', '1.0.0');
+            $journal->record(['op' => 'finalize', 'name' => 'Alpha', 'version' => '2.0.0']);
+            $journal->record(['op' => 'commit']);
+            $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
+                ->onlyMethods(['removeTree', 'quarantinePluginCopy'])->getMock();
+            $manager->setDirectories($this->active, $this->disabled);
+            $previous = $this->active . '/.modmenu-previous-Alpha';
+            $manager->expects($this->once())->method('removeTree')->with($previous)->willReturn(false);
+            $manager->expects($this->once())->method('quarantinePluginCopy')->with($previous)->willReturn(false);
+        } elseif (str_starts_with($outcome, 'damaged')) {
+            file_put_contents($dir . '/' . $id . '.php', "<?php exit; ?>\n{");
+            if ($outcome === 'damaged_stuck') {
+                mkdir($dir . '/' . $id . '.invalid.php', 0700);
+            }
+        }
+
+        try {
+            $messages = $manager->recoverInterrupted($recovery);
+        } finally {
+            if ($lock !== null) {
+                fclose($lock);
+            }
+        }
+
+        $expected = htmlspecialchars(str_replace('{id}', $id, $template));
+        $this->assertSame($outcome, $recovery['journals'][$id]['outcome'] ?? null);
+        $this->assertSame($plugins, $recovery['journals'][$id]['plugins']);
+        $this->assertSame($status, $recovery['status']);
+        $this->assertSame([$expected], $messages);
+        $this->assertSame($status === 'complete' ? '' : $expected, PluginManager::recoveryBlockMessage($recovery));
+        $this->assertSame($outcome === 'damaged' ? [] : [$id], OperationJournal::pending($dir));
+    }
+
+    public static function recoveryOutcomes(): iterable
+    {
+        yield 'busy' => ['busy', 'busy', ['Alpha', 'Beta'], 'ModMenu is still repairing an interrupted change (Alpha, Beta). Try again in a moment.'];
+        yield 'rollback blocked' => ['rollback_blocked', 'blocked', ['Alpha', 'Beta'],
+            "ModMenu couldn't finish rolling back an interrupted change to Alpha, Beta (journal {id}): A copy of \"Alpha\" already exists at the destination. Fix that, then open ModMenu's Installed page to retry."];
+        yield 'cleanup pending' => ['cleanup_pending', 'complete', ['Alpha', 'Beta'],
+            "An interrupted ModMenu change to Alpha, Beta finished, but ModMenu couldn't remove an old copy (journal {id}): Could not discard .modmenu-previous-Alpha. Other plugins can still be changed. ModMenu retries the cleanup on each visit."];
+        yield 'damaged' => ['damaged', 'complete', [], 'A damaged ModMenu journal was set aside: {id}'];
+        yield 'damaged stuck' => ['damaged_stuck', 'blocked', [],
+            "ModMenu couldn't set aside the damaged journal {id}. Move .modmenu-state/journal/{id}.php out of the plugins folder, then reload."];
+    }
+
+    public function testBusyKeepsRetryWording(): void
+    {
+        $recovery = ['status' => 'blocked', 'journals' => []];
+        foreach (self::recoveryOutcomes() as [$outcome, $status, $plugins, $template]) {
+            $id = bin2hex(random_bytes(8));
+            $recovery['journals'][$id] = ['outcome' => $outcome, 'plugins' => $plugins, 'detail' => 'Fixture detail.'];
+        }
+        $message = PluginManager::recoveryBlockMessage($recovery);
+        $this->assertSame(1, substr_count($message, 'Try again in a moment.'));
+        $this->assertStringContainsString('Fix that, then open ModMenu', $message);
+        $this->assertStringNotContainsString('ModMenu retries the cleanup on each visit.', $message);
     }
 
     public function testRecoveryTwiceIsIdempotent(): void
@@ -1341,13 +1498,16 @@ class PluginManagerTest extends Base
         $holder->withPluginLocks(['Beta'], function (): void {
             $dir = $this->journalInterruptedMove();
             $before = OperationJournal::pending($dir);
-            $this->assertSame([], $this->manager->recoverInterrupted($recovery));
-            $this->assertSame(['status' => 'busy', 'plugins' => ['Alpha', 'Beta'], 'changed' => false], $recovery);
+            $this->assertSame(['ModMenu is still repairing an interrupted change (Alpha, Beta). Try again in a moment.'], $this->manager->recoverInterrupted($recovery));
+            $this->assertSame('busy', $recovery['status']);
+            $this->assertSame(['outcome' => 'busy', 'plugins' => ['Alpha', 'Beta'], 'detail' => ''], $recovery['journals'][$before[0]]);
+            $this->assertFalse($recovery['changed']);
             $this->assertSame($before, OperationJournal::pending($dir));
             $this->assertDirectoryExists($this->disabled . '/Alpha');
         });
         $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted($recovery));
-        $this->assertSame(['status' => 'complete', 'plugins' => [], 'changed' => true], $recovery);
+        $this->assertSame('complete', $recovery['status']);
+        $this->assertTrue($recovery['changed']);
     }
 
     public function testConcurrentRecoveryRunsOnce(): void
@@ -1359,8 +1519,10 @@ class PluginManagerTest extends Base
         chmod($path, 0600);
         try {
             $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
-            $this->assertSame([], $this->manager->recoverInterrupted($recovery));
-            $this->assertSame(['status' => 'busy', 'plugins' => ['Alpha', 'Beta'], 'changed' => false], $recovery);
+            $this->assertSame(['ModMenu is still repairing an interrupted change (Alpha, Beta). Try again in a moment.'], $this->manager->recoverInterrupted($recovery));
+            $this->assertSame('busy', $recovery['status']);
+            $this->assertSame(['outcome' => 'busy', 'plugins' => ['Alpha', 'Beta'], 'detail' => ''], $recovery['journals'][$before[0]]);
+            $this->assertFalse($recovery['changed']);
             $this->assertSame($before, OperationJournal::pending($dir));
             $this->assertDirectoryExists($this->disabled . '/Alpha');
         } finally {
@@ -1378,7 +1540,7 @@ class PluginManagerTest extends Base
         try {
             $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
             $this->assertSame([], $this->manager->recoverInterrupted($recovery));
-            $this->assertSame(['status' => 'complete', 'plugins' => [], 'changed' => false], $recovery);
+            $this->assertSame(['status' => 'complete', 'journals' => [], 'changed' => false, 'cleanup_failed' => []], $recovery);
         } finally {
             fclose($lock);
         }
@@ -1406,8 +1568,12 @@ class PluginManagerTest extends Base
         $manager->expects($this->once())->method('removeTree')->with($this->disabled . '/Beta')->willReturn(false);
         $manager->expects($this->once())->method('quarantinePluginCopy')->with($this->disabled . '/Beta')->willReturn(false);
 
-        $this->assertSame(["Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: Alpha, Beta"], $manager->recoverInterrupted($recovery));
-        $this->assertSame(['status' => 'failed', 'plugins' => ['Alpha', 'Beta'], 'changed' => $moveFirst], $recovery);
+        $detail = 'Could not remove "Beta". Its folder may be a bind mount or read-only.';
+        $message = "ModMenu couldn't finish rolling back an interrupted change to Alpha, Beta (journal $id): $detail Fix that, then open ModMenu's Installed page to retry.";
+        $this->assertSame([htmlspecialchars($message)], $manager->recoverInterrupted($recovery));
+        $this->assertSame('blocked', $recovery['status']);
+        $this->assertSame(['outcome' => 'rollback_blocked', 'plugins' => ['Alpha', 'Beta'], 'detail' => htmlspecialchars($detail)], $recovery['journals'][$id]);
+        $this->assertSame($moveFirst, $recovery['changed']);
         $this->assertSame($moveFirst ? 'active' : 'disabled', $manager->installedMap()['Alpha']['status']);
         $this->assertSame([$id], OperationJournal::pending($dir));
         $this->assertDirectoryExists($this->disabled . '/Beta');
@@ -1511,7 +1677,7 @@ class PluginManagerTest extends Base
         })->setDirectories($this->active, $this->disabled);
 
         $this->assertSame([], $manager->recoverInterrupted($recovery));
-        $this->assertSame(['status' => 'complete', 'plugins' => [], 'changed' => false], $recovery);
+        $this->assertSame(['status' => 'complete', 'journals' => [], 'changed' => false, 'cleanup_failed' => []], $recovery);
         $this->assertSame([], OperationJournal::pending($dir));
         $this->assertFileDoesNotExist($dir . '/' . $id . '.invalid.php');
         $this->assertSame('disabled', $manager->installedMap()['Alpha']['status']);
@@ -1645,8 +1811,9 @@ class PluginManagerTest extends Base
         try {
             $messages = $this->manager->recoverInterrupted($recovery);
 
-            $this->assertSame('failed', $recovery['status']);
-            $this->assertStringContainsString('damaged', implode(' ', $messages));
+            $this->assertSame('blocked', $recovery['status']);
+            $relative = $role === 'journal' ? '.modmenu-state/journal' : basename($path);
+            $this->assertStringContainsString('recovery path ' . $relative, implode(' ', $messages));
             $this->assertSame($before, scandir($journalDir));
             $this->assertDirectoryExists(($role === 'disabled' ? $original : $this->disabled) . '/Alpha');
             $this->assertDirectoryDoesNotExist($this->active . '/Alpha');
@@ -1698,7 +1865,8 @@ class PluginManagerTest extends Base
         $journal->record(['op' => 'commit']);
 
         $this->assertSame(['An interrupted ModMenu change was finished: Alpha, Beta.'], $this->manager->recoverInterrupted($recovery));
-        $this->assertSame(['status' => 'complete', 'plugins' => [], 'changed' => true], $recovery);
+        $this->assertSame('complete', $recovery['status']);
+        $this->assertTrue($recovery['changed']);
         $this->assertDirectoryDoesNotExist($this->active . '/.modmenu-previous-Alpha');
         $this->assertSame(['Alpha' => '2.0.0', 'Beta' => '3.0.0'], array_map(
             static fn (array $plugin): string => $plugin['version'],
@@ -3131,10 +3299,12 @@ class PluginManagerTest extends Base
         $this->seedPlugin($this->disabled, 'Beta', '1.0.0');
 
         $url = 'https://x/alpha.zip';
-        if (in_array($action, ['updateFromUrl', 'installFromUrl'], true)) {
+        $catalog = [];
+        if (in_array($action, ['updateFromUrl', 'installFromUrl', 'installFromFile', 'updateAll', 'applySelected'], true)) {
             $zip = $this->makeZip('Alpha', '2.0.0');
             $this->stubDownloads([$url => $zip]);
-            $this->manager->setCatalog(['Alpha' => ['download' => $url, 'sha256' => hash_file('sha256', $zip)]]);
+            $catalog = ['Alpha' => ['version' => '2.0.0', 'download' => $url, 'sha256' => hash_file('sha256', $zip)]];
+            $this->manager->setCatalog($catalog);
         }
         $state = new PrivateState($this->container);
         if (in_array($action, ['adopt', 'unbind', 'dismiss'], true)) {
@@ -3157,23 +3327,32 @@ class PluginManagerTest extends Base
         }
         $args = match ($action) {
             'updateFromUrl', 'installFromUrl' => [$url, 'Alpha'],
+            'installFromFile' => [$zip],
+            'updateAll' => [$catalog],
+            'applySelected' => [['Alpha'], $catalog],
             'migrate' => ['Alpha', []],
-            'resolveAndActivate' => ['Alpha', 'enable', '', []],
+            'resolveAndActivate', 'resolveConflictsAndActivate' => ['Alpha', 'enable', '', []],
             'adopt', 'dismiss' => ['Alpha', $sourceId, $fetch],
             default => ['Alpha'],
         };
+        $bulk = in_array($action, ['updateAll', 'applySelected'], true);
         $change = fn () => $this->manager->$action(...$args);
         $beforeState = $state->read();
 
         $writer = (new PluginManager($this->container))->setDirectories($this->active, $this->disabled);
         $role = $status === 'active' ? 'disabled' : 'active';
-        $writer->withPluginLocks(['Alpha'], function () use ($writer, $original, $interrupted, $status, $role, $change): void {
+        $writer->withPluginLocks(['Alpha'], function () use ($writer, $original, $interrupted, $status, $role, $change, $bulk): void {
             $journal = (new ReflectionMethod(PluginManager::class, 'beginJournal'))->invoke($writer, ['alpha']);
             $journal->record(['op' => 'move', 'name' => 'Alpha', 'from' => $status, 'to' => $role, 'aside' => '0123456789abcdef']);
             $this->assertTrue(rename($original, $interrupted));
             // A journal whose writer still holds the lock must report contention first.
             try {
-                $change();
+                $result = $change();
+                if ($bulk) {
+                    $this->assertSame(['Alpha' => 'Alpha is busy with another ModMenu action. Try again in a moment.'], $result['failed']);
+                    $this->assertSame([], $result['updated']);
+                    return;
+                }
                 $this->fail('Expected the writer to still hold the lock.');
             } catch (ModMenuException $e) {
                 $this->assertSame('Alpha is busy with another ModMenu action. Try again in a moment.', $e->getMessage());
@@ -3183,11 +3362,17 @@ class PluginManagerTest extends Base
 
         clearstatcache();
         $before = [fileinode($interrupted), filemtime($interrupted), hash_file('sha256', $interrupted . '/plugin.json')];
+        $refusal = "Alpha has an interrupted ModMenu change that must be repaired first. Open ModMenu's Installed page to retry the repair.";
         try {
-            $change();
-            $this->fail('Expected the interrupted change to block ' . $action);
+            $result = $change();
+            if ($bulk) {
+                $this->assertSame(['Alpha' => $refusal], $result['failed']);
+                $this->assertSame([], $result['updated']);
+            } else {
+                $this->fail('Expected the interrupted change to block ' . $action);
+            }
         } catch (ModMenuException $e) {
-            $this->assertSame("Alpha has an interrupted ModMenu change that must be repaired first. Open ModMenu's Installed page to retry the repair.", $e->getMessage());
+            $this->assertSame($refusal, $e->getMessage());
             $this->assertSame(3, $e->getCode());
         }
         clearstatcache();
@@ -3207,6 +3392,7 @@ class PluginManagerTest extends Base
             'enable' => 'disabled', 'disable' => 'active', 'uninstall' => 'active',
             'updateFromUrl' => 'active', 'installFromUrl' => 'disabled', 'migrate' => 'active',
             'resolveAndActivate' => 'disabled', 'adopt' => 'active', 'unbind' => 'active', 'dismiss' => 'active',
+            'installFromFile' => 'active', 'resolveConflictsAndActivate' => 'disabled', 'updateAll' => 'active', 'applySelected' => 'active',
         ] as $action => $status) {
             yield $action => [$action, $status];
         }
@@ -3292,14 +3478,17 @@ class PluginManagerTest extends Base
 
         $messages = $this->manager->recoverInterrupted($recovery);
 
-        $this->assertSame('failed', $recovery['status']);
+        $this->assertSame('blocked', $recovery['status']);
         $this->assertFalse($recovery['changed']);
         $this->assertCount(2, $messages);
-        foreach ($messages as $message) {
-            foreach ($ids as $id) {
-                $this->assertStringContainsString($id, $message);
-            }
+        foreach ($ids as $index => $id) {
+            $this->assertSame('rollback_blocked', $recovery['journals'][$id]['outcome']);
+            $plugins = implode(', ', $recovery['journals'][$id]['plugins']);
+            $other = $ids[1 - $index];
+            $message = "ModMenu couldn't finish rolling back an interrupted change to $plugins (journal $id): These plugins also have pending journals $other. Fix that, then open ModMenu's Installed page to retry.";
+            $this->assertSame(htmlspecialchars($message), $messages[$index]);
         }
+        $this->assertSame(implode(' ', $messages), PluginManager::recoveryBlockMessage($recovery));
         $this->assertSame($ids, OperationJournal::pending($dir));
         $this->assertDirectoryExists($this->disabled . '/Alpha');
         $this->assertDirectoryDoesNotExist($this->active . '/Alpha');

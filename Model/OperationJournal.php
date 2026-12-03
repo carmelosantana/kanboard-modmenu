@@ -10,7 +10,7 @@ use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
  * the last published snapshot to find the locks, then reload under those
  * locks before applying any steps.
  */
-final class OperationJournal
+class OperationJournal
 {
     public const KEY_FILE = '.modmenu-journal-key.php';
     public const STATE_DIR = '.modmenu-state';
@@ -75,7 +75,7 @@ final class OperationJournal
         return $journal;
     }
 
-    /** Publish an authenticated 1.10 snapshot before its open marker is retired. */
+    /** Publish an authenticated 1.10 snapshot while the caller holds recover.lock. */
     public static function adopt(string $dir, string $id, array $locks, array $steps, string $keyFile): void
     {
         if (! self::isId($id) || ! self::validLocks($locks)) {
@@ -90,18 +90,29 @@ final class OperationJournal
         if (SecureFile::inspect($path, false, self::damaged(...)) === null) {
             $temp = $dir.'/'.$id.'.'.bin2hex(random_bytes(8)).'.php.tmp';
             $journal->writeTemp($temp, $steps);
-            // Publish the complete snapshot without overwriting a prior import.
-            $linked = function_exists('link') && @link($temp, $path);
-            @unlink($temp);
-            if (! $linked && SecureFile::inspect($path, false, self::damaged(...)) === null) {
-                throw self::writeFailed();
+            try {
+                // The recovery lock serializes imports on filesystems without hard links.
+                if (! static::linkSnapshot($temp, $path)
+                    && SecureFile::inspect($path, false, self::damaged(...)) === null
+                    && ! @rename($temp, $path)) {
+                    throw self::writeFailed();
+                }
+            } finally {
+                @unlink($temp);
             }
         }
-        self::load($dir, $id, $keyFile);
+        if (! self::load($dir, $id, $keyFile)->legacy) {
+            throw new JournalDamaged();
+        }
         if (! self::syncDirectory($dir) || ! self::syncDirectory(dirname($dir))
             || ! self::syncDirectory(dirname($keyFile))) {
             throw self::writeFailed();
         }
+    }
+
+    protected static function linkSnapshot(string $temp, string $path): bool
+    {
+        return function_exists('link') && @link($temp, $path);
     }
 
     /** @internal Validate and authenticate the steps of a canonical 1.10 document. */

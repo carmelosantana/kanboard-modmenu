@@ -893,7 +893,7 @@ class ControllerFlowTest extends Base
         [$id] = OperationJournal::pending($dir);
         $notice = match ($state) {
             'damaged' => 'A damaged ModMenu journal was set aside: ' . $id,
-            'blocked' => "Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: ShadcnTheme",
+            'blocked' => "ModMenu couldn't finish rolling back an interrupted change to ShadcnTheme (journal $id): A copy of \"ShadcnTheme\" already exists at the destination. Fix that, then open ModMenu's Installed page to retry.",
             default => 'An interrupted ModMenu change was rolled back: ShadcnTheme.',
         };
         if ($state === 'damaged') {
@@ -1031,7 +1031,10 @@ class ControllerFlowTest extends Base
 
         $this->assertSame($before, OperationJournal::pending($dir));
         $this->assertSame('disabled', $manager->installedMap()['ShadcnTheme']['status']);
-        $this->assertStringContainsString('ModMenu is still repairing an interrupted change (ShadcnTheme). Try again in a moment.', $this->flashes['failure']);
+        [$id] = $before;
+        $detail = 'Could not move "ShadcnTheme". Its folder may be a bind mount or read-only.';
+        $notice = "ModMenu couldn't finish rolling back an interrupted change to ShadcnTheme (journal $id): $detail Fix that, then open ModMenu's Installed page to retry.";
+        $this->assertSame(htmlspecialchars($notice), $this->flashes['failure']);
 
         $canRecover = true;
         $this->controller($manager, $catalog)->install();
@@ -1072,6 +1075,117 @@ class ControllerFlowTest extends Base
             $_FILES = $files;
             fclose($lock);
         }
+    }
+
+    public function testCleanupPendingDoesNotBlockUnrelatedChanges(): void
+    {
+        [$manager, $journal, $notice] = $this->cleanupPendingFixture();
+        $this->post(['name' => 'Harbor']);
+
+        $this->controller($manager)->enable();
+
+        $this->assertSame('active', $manager->installedMap()['Harbor']['status']);
+        $this->assertSame('Plugin enabled. ' . $notice, $this->flashes['success']);
+        $this->assertFileExists($this->recoveryJournalDir() . '/' . $journal->id . '.php');
+
+        $archive = $this->migrationFixtureRoot . '/theme.zip';
+        $zip = new ZipArchive();
+        $zip->open($archive, ZipArchive::CREATE);
+        $zip->addFromString('ShadcnTheme/Plugin.php', '<?php');
+        $zip->addFromString('ShadcnTheme/plugin.json', '{"version":"3.0.0"}');
+        $zip->close();
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $downloader->method('download')->willReturn($archive);
+        $manager->setArchiveDownloader($downloader);
+        $catalog = ['ShadcnTheme' => ['download' => 'https://x/theme.zip', 'sha256' => hash_file('sha256', $archive)]];
+        $this->flashes = [];
+        $this->post(['name' => 'ShadcnTheme']);
+
+        $this->controller($manager, $catalog)->update();
+
+        $this->assertSame("ShadcnTheme has an interrupted ModMenu change that must be repaired first. Open ModMenu's Installed page to retry the repair. " . $notice, $this->flashes['failure']);
+        $this->assertSame('2.0.0', $manager->installedMap()['ShadcnTheme']['version']);
+    }
+
+    public function testRollbackBlockedBlocksAllChanges(): void
+    {
+        [$manager, $notice] = $this->rollbackBlockedFixture();
+        $this->post(['name' => 'Harbor']);
+
+        $this->controller($manager)->enable();
+
+        $this->assertSame('disabled', $manager->installedMap()['Harbor']['status']);
+        $this->assertSame(['failure' => $notice], $this->flashes);
+    }
+
+    /** @dataProvider uploadRecoveryOutcomes */
+    #[\PHPUnit\Framework\Attributes\DataProvider('uploadRecoveryOutcomes')]
+    public function testUploadHonorsRecoveryOutcome(bool $blocked): void
+    {
+        $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['installFromFile', 'removeTree', 'quarantinePluginCopy'])->getMock();
+        if ($blocked) {
+            [, $notice] = $this->rollbackBlockedFixture($manager);
+        } else {
+            [, , $notice] = $this->cleanupPendingFixture($manager);
+        }
+        $manager->expects($blocked ? $this->never() : $this->once())->method('installFromFile')->with('unused')->willReturn('Alpha');
+        $controller = $this->getMockBuilder(UploadController::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['manager'])->getMock();
+        $controller->method('manager')->willReturn($manager);
+        $this->container['modMenuDirectoryDownloader'] = new ArchiveDownloader(
+            static fn () => ['140.82.112.3'],
+            static function ($url, $address, $header, $write) {
+                $write(null, '[]');
+                return [200, null];
+            }
+        );
+        $files = $_FILES;
+        $_FILES = ['plugin' => ['name' => 'Alpha.zip', 'error' => UPLOAD_ERR_OK, 'tmp_name' => 'unused']];
+        try {
+            $this->post([]);
+            $controller->upload();
+        } finally {
+            $_FILES = $files;
+        }
+
+        $this->assertSame($blocked ? ['failure' => $notice] : ['success' => 'Plugin &quot;Alpha&quot; installed. ' . $notice], $this->flashes);
+    }
+
+    public static function uploadRecoveryOutcomes(): iterable
+    {
+        yield 'rollback blocked' => [true];
+        yield 'cleanup pending' => [false];
+    }
+
+    private function cleanupPendingFixture(?PluginManager $manager = null): array
+    {
+        $manager ??= $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['removeTree', 'quarantinePluginCopy'])->getMock();
+        $this->migrationFixture(harbor: ['version' => '1.0.0'], manager: $manager);
+        $active = $this->migrationFixtureRoot . '/active';
+        $previous = $active . '/.modmenu-previous-ShadcnTheme';
+        file_put_contents($active . '/ShadcnTheme/plugin.json', '{"version":"2.0.0"}');
+        mkdir($previous);
+        $manager->method('removeTree')->with($previous)->willReturn(false);
+        $manager->method('quarantinePluginCopy')->with($previous)->willReturn(false);
+        $journal = OperationJournal::begin($this->recoveryJournalDir(), ['ShadcnTheme'], $this->journalKeyFile());
+        $journal->record(['op' => 'finalize', 'name' => 'ShadcnTheme', 'version' => '2.0.0']);
+        $journal->record(['op' => 'commit']);
+        $notice = "An interrupted ModMenu change to ShadcnTheme finished, but ModMenu couldn't remove an old copy (journal {$journal->id}): Could not discard .modmenu-previous-ShadcnTheme. Other plugins can still be changed. ModMenu retries the cleanup on each visit.";
+        return [$manager, $journal, htmlspecialchars($notice)];
+    }
+
+    private function rollbackBlockedFixture(?PluginManager $manager = null): array
+    {
+        $manager = $this->interruptedChangeFixture($manager);
+        $root = $this->migrationFixtureRoot;
+        file_put_contents($root . '/active/ShadcnTheme', 'keep');
+        mkdir($root . '/disabled/Harbor');
+        file_put_contents($root . '/disabled/Harbor/Plugin.php', '<?php');
+        [$id] = OperationJournal::pending($this->recoveryJournalDir());
+        $notice = "ModMenu couldn't finish rolling back an interrupted change to ShadcnTheme (journal $id): A copy of \"ShadcnTheme\" already exists at the destination. Fix that, then open ModMenu's Installed page to retry.";
+        return [$manager, htmlspecialchars($notice)];
     }
 
     public function testUploadRecoversAfterCsrfAndBeforeInstalling(): void

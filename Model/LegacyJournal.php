@@ -13,16 +13,17 @@ final class LegacyJournal
     private const MARKER_PREFIX = '.modmenu-journal-open-';
     private const MAX_JOURNAL_BYTES = 256 * 1024;
 
-    public static function hasPending(string $legacyDir, string $keyFile): bool
+    /** @return list<string> */
+    public static function pending(string $legacyDir, string $keyFile): array
     {
         // Markerless v3 journals still need to be quarantined.
-        return self::markerIds(dirname($keyFile)) !== [] || self::journalIds($legacyDir) !== [];
+        return array_values(array_unique(array_merge(self::markerIds(dirname($keyFile)), self::journalIds($legacyDir))));
     }
 
     /**
      * The caller holds recover.lock, and only runs recovery after import returns.
      *
-     * @return list<string> Notices for damaged journals that were set aside.
+     * @return array<string, array{outcome: 'damaged'|'damaged_stuck', detail: string}>
      */
     public static function importAll(string $legacyDir, string $keyFile, string $journalDir): array
     {
@@ -30,47 +31,58 @@ final class LegacyJournal
         $markers = self::markerIds($pluginsDir);
         $journals = self::journalIds($legacyDir);
         $journalIds = array_fill_keys($journals, true);
-        $messages = [];
+        $outcomes = [];
         foreach (array_unique(array_merge($markers, $journals)) as $id) {
             $marker = $pluginsDir.'/'.self::MARKER_PREFIX.$id.'.php';
             $path = $legacyDir.'/'.$id.'.json';
-            $hasJournal = isset($journalIds[$id]);
-
             try {
-                $adopted = OperationJournal::load($journalDir, $id, $keyFile);
-            } catch (JournalDamaged) {
-                $adopted = null;
-            }
-            if ($adopted?->legacy) {
-                // A crash can leave the legacy JSON even after the marker was tombstoned.
-                OperationJournal::adopt($journalDir, $id, $adopted->locks, $adopted->steps(), $keyFile);
-            } elseif (! $hasJournal) {
-                self::retireOrphan($marker, $id);
-                continue;
-            } else {
-                try {
-                    [$locks, $steps] = self::read($path, $marker, $id, $keyFile);
-                } catch (JournalDamaged) {
-                    self::retireMarker($marker, $id);
-                    if (! @rename($path, $legacyDir.'/'.$id.'.invalid')) {
-                        throw self::retirementFailed($id, basename($path));
-                    }
-                    self::syncDirectory($legacyDir);
-                    $messages[] = t('A damaged ModMenu journal was set aside: %s', $id);
-                    continue;
+                if (! self::importJournal($path, $marker, $id, $keyFile, $journalDir, isset($journalIds[$id]))) {
+                    $outcomes[$id] = ['outcome' => 'damaged', 'detail' => ''];
                 }
-                OperationJournal::adopt($journalDir, $id, $locks, $steps, $keyFile);
-            }
-
-            self::retireMarker($marker, $id);
-            if ($hasJournal) {
-                if (! @unlink($path)) {
-                    throw self::retirementFailed($id, basename($path));
-                }
-                self::syncDirectory($legacyDir);
+            } catch (ModMenuException $e) {
+                // A damaged v4 snapshot at an authenticated legacy ID needs operator attention.
+                $outcomes[$id] = ['outcome' => 'damaged_stuck', 'detail' => $e instanceof JournalDamaged ? '' : $e->getMessage()];
             }
         }
-        return $messages;
+        return $outcomes;
+    }
+
+    /** False when the legacy journal was quarantined. */
+    private static function importJournal(string $path, string $marker, string $id, string $keyFile, string $journalDir, bool $hasJournal): bool
+    {
+        try {
+            $adopted = OperationJournal::load($journalDir, $id, $keyFile);
+        } catch (JournalDamaged) {
+            $adopted = null;
+        }
+        if ($adopted?->legacy) {
+            // A crash can leave the legacy JSON even after the marker was tombstoned.
+            OperationJournal::adopt($journalDir, $id, $adopted->locks, $adopted->steps(), $keyFile);
+        } elseif (! $hasJournal) {
+            self::retireOrphan($marker, $id);
+            return true;
+        } else {
+            try {
+                [$locks, $steps] = self::read($path, $marker, $id, $keyFile);
+            } catch (JournalDamaged) {
+                self::retireMarker($marker, $id);
+                if (! @rename($path, dirname($path).'/'.$id.'.invalid')) {
+                    throw self::retirementFailed($id, $path);
+                }
+                self::syncDirectory(dirname($path));
+                return false;
+            }
+            OperationJournal::adopt($journalDir, $id, $locks, $steps, $keyFile);
+        }
+
+        self::retireMarker($marker, $id);
+        if ($hasJournal) {
+            if (! @unlink($path)) {
+                throw self::retirementFailed($id, $path);
+            }
+            self::syncDirectory(dirname($path));
+        }
+        return true;
     }
 
     /** @return list<string> */
@@ -169,7 +181,7 @@ final class LegacyJournal
 
     private static function retireMarker(string $path, string $id): void
     {
-        $failed = static fn () => self::retirementFailed($id, basename($path));
+        $failed = static fn () => self::retirementFailed($id, $path, marker: true);
         try {
             $stat = SecureFile::inspect($path, false, self::damaged(...));
         } catch (JournalDamaged) {
@@ -230,8 +242,10 @@ final class LegacyJournal
         return new JournalDamaged();
     }
 
-    private static function retirementFailed(string $id, string $file): ModMenuException
+    private static function retirementFailed(string $id, string $path, bool $marker = false): ModMenuException
     {
-        return new ModMenuException(t('ModMenu could not set aside a damaged operation journal: %s', $id.' ('.$file.')'));
+        return new ModMenuException($marker
+            ? t("ModMenu couldn't set aside the damaged journal %s. Move %s out of the plugins folder, then reload.", $id, basename($path))
+            : t("ModMenu couldn't set aside the damaged journal %s. Move %s out of ModMenu's data folder, then reload.", $id, basename(dirname(dirname($path))).'/journal/'.basename($path)));
     }
 }
