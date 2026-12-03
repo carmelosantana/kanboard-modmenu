@@ -964,7 +964,7 @@ class PluginManagerTest extends Base
             'rmdir_if_empty' => ['role' => 'disabled'],
             'remove_copy' => ['name' => 'Alpha', 'role' => 'disabled', 'activated' => false],
             'restore_previous' => ['name' => 'Alpha', 'parked' => '0123456789abcdef'],
-            'move' => ['name' => 'Alpha', 'from' => 'disabled', 'to' => 'active'],
+            'move' => ['name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef'],
             'finalize' => ['name' => 'Alpha', 'version' => '2.0.0'],
         };
 
@@ -1017,8 +1017,73 @@ class PluginManagerTest extends Base
         $dir = $this->recoveryJournalDir();
         $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
         OperationJournal::begin($dir, ['Alpha', 'Beta'])
-            ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active']);
+            ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
         return $dir;
+    }
+
+    /** @dataProvider migrationMoveDirections */
+    #[\PHPUnit\Framework\Attributes\DataProvider('migrationMoveDirections')]
+    public function testMigrationRecoversSourceParkedUnderJournalledId(string $name, string $fromRole, string $toRole): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
+        $this->seedPlugin($this->disabled, 'Harbor', '2.0.0', ['requires' => [['plugin' => 'Foundation']]]);
+        $this->seedPlugin($this->disabled, 'Foundation', '1.0.0');
+        $paths = ['active' => $this->active, 'disabled' => $this->disabled];
+        $from = $paths[$fromRole] . '/' . $name;
+        $to = $paths[$toRole] . '/' . $name;
+        $parkingPrefix = $paths[$fromRole] . '/.modmenu-move-';
+        $parked = null;
+        $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['renameDir'])->getMock();
+        $manager->setDirectories($this->active, $this->disabled);
+        $manager->method('renameDir')->willReturnCallback(
+            function (string $src, string $dst) use ($from, $to, $parkingPrefix, &$parked): bool {
+                if ($src === $from && $dst === $to) {
+                    return false; // Force the cross-filesystem copy path.
+                }
+                if ($src === $from && str_starts_with($dst, $parkingPrefix)) {
+                    $this->assertTrue(rename($src, $dst));
+                    $parked = $dst;
+                    throw new RuntimeException('Interrupted after parking the source');
+                }
+                // Leave the interrupted step on disk for a fresh manager to recover.
+                return $src !== $parked && rename($src, $dst);
+            }
+        );
+
+        try {
+            $manager->migrate('ShadcnTheme', [], true);
+            $this->fail('Migration continued after parking the source.');
+        } catch (ModMenuException $e) {
+            $this->assertStringContainsString('Interrupted after parking the source', $e->getMessage());
+        }
+
+        $ids = OperationJournal::pending($dir);
+        $this->assertCount(1, $ids);
+        $journal = OperationJournal::load($dir, $ids[0]);
+        $steps = $journal->steps();
+        $step = $steps[array_key_last($steps)];
+        $this->assertSame(['move', $name, $toRole, $fromRole], [$step['op'], $step['name'], $step['from'], $step['to']]);
+        $this->assertSame($parkingPrefix . $step['aside'], $parked);
+        $this->assertDirectoryExists($parked);
+        $this->assertDirectoryDoesNotExist($from);
+        $this->assertDirectoryDoesNotExist($to);
+
+        $this->assertSame(
+            ['An interrupted ModMenu change was rolled back: ShadcnTheme, Harbor, Foundation.'],
+            $this->manager->recoverInterrupted()
+        );
+        $this->assertDirectoryExists($from);
+        $this->assertDirectoryDoesNotExist($to);
+        $this->assertDirectoryDoesNotExist($parked);
+        $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public static function migrationMoveDirections(): iterable
+    {
+        yield 'disable the old plugin' => ['ShadcnTheme', 'active', 'disabled'];
+        yield 'enable a requirement' => ['Foundation', 'disabled', 'active'];
     }
 
     /** @dataProvider interruptedCrossFilesystemMoves */
@@ -1052,11 +1117,16 @@ class PluginManagerTest extends Base
         yield 'published during undo' => ['disabled', 'active'];
     }
 
-    public function testInterruptedMoveWithoutEitherEndpointIsQuarantined(): void
+    /** @dataProvider missingMoveCopies */
+    #[\PHPUnit\Framework\Attributes\DataProvider('missingMoveCopies')]
+    public function testInterruptedMoveWithoutEitherEndpointIsQuarantined(bool $earlierInstall): void
     {
         $dir = $this->recoveryJournalDir();
-        OperationJournal::begin($dir, ['Alpha'])
-            ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active']);
+        $journal = OperationJournal::begin($dir, ['Alpha']);
+        if ($earlierInstall) {
+            $journal->record(['op' => 'remove_copy', 'name' => 'Alpha', 'role' => 'disabled', 'activated' => false]);
+        }
+        $journal->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'active', 'to' => 'disabled', 'aside' => '0123456789abcdef']);
         [$id] = OperationJournal::pending($dir);
 
         $failed = false;
@@ -1064,6 +1134,12 @@ class PluginManagerTest extends Base
         $this->assertTrue($failed);
         $this->assertFileExists($dir . '/' . $id . '.invalid');
         $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public static function missingMoveCopies(): iterable
+    {
+        yield 'no earlier install' => [false];
+        yield 'earlier install without explicit new_copy' => [true];
     }
 
     public function testRecoveryTwiceIsIdempotent(): void
@@ -1074,7 +1150,7 @@ class PluginManagerTest extends Base
         // A previous recovery already moved Alpha back and removed the freshly installed Beta.
         rename($this->disabled . '/Alpha', $this->active . '/Alpha');
         $journal->record(['op' => 'remove_copy', 'name' => 'Beta', 'role' => 'disabled', 'activated' => false]);
-        $journal->record(['op' => 'move', 'name' => 'Beta', 'from' => 'active', 'to' => 'disabled']);
+        $journal->record(['op' => 'move', 'name' => 'Beta', 'from' => 'active', 'to' => 'disabled', 'aside' => 'fedcba9876543210', 'new_copy' => true]);
 
         $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted());
         $this->assertSame([], $this->manager->recoverInterrupted());
@@ -1157,7 +1233,7 @@ class PluginManagerTest extends Base
         $obstruction = $this->active . '/Alpha';
         file_put_contents($obstruction, 'keep');
         OperationJournal::begin($dir, ['Alpha'])
-            ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active']);
+            ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
         [$id] = OperationJournal::pending($dir);
 
         $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted());

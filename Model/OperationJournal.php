@@ -230,9 +230,9 @@ final class OperationJournal
                 && $step['role'] === 'disabled' && ! $isSelf && is_bool($step['activated']),
             'restore_previous' => self::hasKeys($step, ['name', 'op', 'parked'])
                 && self::isId($step['parked']),
-            'move' => self::hasKeys(array_diff_key($step, ['aside' => true, 'new_copy' => true]), ['from', 'name', 'op', 'to'])
+            'move' => self::hasKeys(array_diff_key($step, ['new_copy' => true]), ['aside', 'from', 'name', 'op', 'to'])
                 && self::isRole($step['from']) && self::isRole($step['to'])
-                && (! array_key_exists('aside', $step) || self::isId($step['aside']))
+                && self::isId($step['aside'])
                 && (! array_key_exists('new_copy', $step) || ($step['new_copy'] === true && $step['from'] === 'active' && $step['to'] === 'disabled'))
                 && (! $isSelf || $step['to'] === 'active'),
             'finalize' => self::hasKeys($step, ['name', 'op', 'version'])

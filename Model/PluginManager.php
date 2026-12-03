@@ -457,13 +457,9 @@ class PluginManager extends Base
                 if ($journal->locks !== $snapshot->locks) {
                     throw new JournalDamaged();
                 }
-                $newCopies = [];
-                foreach ($journal->steps() as $index => $step) {
+                foreach ($journal->steps() as $step) {
                     if (isset($step['name']) && ! in_array(PluginName::key($step['name']), $keys, true)) {
                         throw new JournalDamaged();
-                    }
-                    if ($step['op'] === 'remove_copy') {
-                        $newCopies[$step['name']] ??= $index;
                     }
                 }
 
@@ -471,16 +467,7 @@ class PluginManager extends Base
                 if ($committed) {
                     $this->finalizeMigration($journal);
                 } else {
-                    foreach (array_reverse($journal->steps(), true) as $index => $step) {
-                        if ($step['op'] === 'move' && ! isset($step['aside'])) {
-                            // Older writers did not persist an aside ID. Give their undo one.
-                            $step['aside'] = bin2hex(random_bytes(8));
-                            if ($step['from'] === 'active' && $step['to'] === 'disabled'
-                                && ($newCopies[$step['name']] ?? $index) < $index) {
-                                $step['new_copy'] = true;
-                            }
-                            $journal->update($index, $step);
-                        }
+                    foreach (array_reverse($journal->steps()) as $step) {
                         $this->undoStep($step);
                     }
                 }
@@ -624,6 +611,7 @@ class PluginManager extends Base
                 $path = $dir . '/' . $name;
                 // The worker can stop after enabling the copy but before updating the record.
                 if (is_dir($dirs['active'] . '/' . $name) && ($step['activated'] || ! file_exists($path))) {
+                    // The fallback parks the disposable copy under its parent with a fresh .modmenu-move-<id> name for cleanup.
                     $this->move($name, $dirs['active'], $dir);
                 }
                 if (file_exists($path) || is_link($path)) {
@@ -646,8 +634,8 @@ class PluginManager extends Base
         $name = $step['name'];
         $source = $from . '/' . $name;
         $destination = $to . '/' . $name;
-        $aside = $step['aside'] ?? null;
-        $asides = $aside === null ? [] : [
+        $aside = $step['aside'];
+        $asides = [
             $source => $from . self::MOVE_ASIDE_PREFIX . $aside,
             $destination => $to . self::MOVE_ASIDE_PREFIX . $aside,
         ];
@@ -661,7 +649,7 @@ class PluginManager extends Base
                 if (is_link($parked) || ! is_dir($parked)) {
                     throw new JournalDamaged();
                 }
-                if (! @rename($parked, $original)) {
+                if (! $this->renameDir($parked, $original)) {
                     throw new ModMenuException(t('Could not restore "%s".', $name));
                 }
                 break;
@@ -1078,7 +1066,8 @@ class PluginManager extends Base
                 if (is_link($parked)) {
                     throw new ModMenuException(t('Could not create the target directory.'));
                 }
-                $this->move($name, $this->activeDir(), $parked);
+                // Reuse the recorded ID for the fallback's .modmenu-move-<id> directory.
+                $this->move($name, $this->activeDir(), $parked, $suffix);
             }
             if (! @rename($previous, $target)) {
                 throw new ModMenuException(t('Could not restore the previous version of %s.', $name));
@@ -1230,7 +1219,7 @@ class PluginManager extends Base
         if (file_exists($dst)) {
             throw new ModMenuException(t('A copy of "%s" already exists at the destination.', $name));
         }
-        if (@rename($src, $dst)) {
+        if ($this->renameDir($src, $dst)) {
             return;
         }
 
@@ -1241,7 +1230,7 @@ class PluginManager extends Base
         $staged = $staging . '/' . $name;
         $aside = $from . self::MOVE_ASIDE_PREFIX . ($asideId ?? bin2hex(random_bytes(8)));
         try {
-            if (@lstat($aside) === false && $this->copyTree($src, $staged) && @rename($src, $aside)) {
+            if (@lstat($aside) === false && $this->copyTree($src, $staged) && $this->renameDir($src, $aside)) {
                 if (! file_exists($dst) && ! is_link($dst) && @rename($staged, $dst)) {
                     PluginSwap::removeTree($aside);
                     return;
@@ -1255,6 +1244,11 @@ class PluginManager extends Base
         }
 
         throw new ModMenuException(t('Could not move "%s". Its folder may be a bind mount or read-only.', $name));
+    }
+
+    protected function renameDir(string $from, string $to): bool
+    {
+        return @rename($from, $to);
     }
 
     private function copyTree(string $src, string $dst): bool
