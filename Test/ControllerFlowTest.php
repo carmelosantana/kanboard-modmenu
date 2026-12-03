@@ -893,7 +893,7 @@ class ControllerFlowTest extends Base
         [$id] = OperationJournal::pending($dir);
         $notice = match ($state) {
             'damaged' => 'A damaged ModMenu journal was set aside: ' . $id,
-            'blocked' => "ModMenu couldn't finish rolling back an interrupted change to ShadcnTheme (journal $id): A copy of \"ShadcnTheme\" already exists at the destination. Fix that, then open ModMenu's Installed page to retry.",
+            'blocked' => "ModMenu couldn't finish rolling back an interrupted change to ShadcnTheme (journal $id): Could not restore \"ShadcnTheme\": plugins/ShadcnTheme is in the way. Move it out of the way, then retry. Fix that, then open ModMenu's Installed page to retry.",
             default => 'An interrupted ModMenu change was rolled back: ShadcnTheme.',
         };
         if ($state === 'damaged') {
@@ -1184,7 +1184,7 @@ class ControllerFlowTest extends Base
         mkdir($root . '/disabled/Harbor');
         file_put_contents($root . '/disabled/Harbor/Plugin.php', '<?php');
         [$id] = OperationJournal::pending($this->recoveryJournalDir());
-        $notice = "ModMenu couldn't finish rolling back an interrupted change to ShadcnTheme (journal $id): A copy of \"ShadcnTheme\" already exists at the destination. Fix that, then open ModMenu's Installed page to retry.";
+        $notice = "ModMenu couldn't finish rolling back an interrupted change to ShadcnTheme (journal $id): Could not restore \"ShadcnTheme\": plugins/ShadcnTheme is in the way. Move it out of the way, then retry. Fix that, then open ModMenu's Installed page to retry.";
         return [$manager, htmlspecialchars($notice)];
     }
 

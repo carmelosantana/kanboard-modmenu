@@ -1437,10 +1437,7 @@ class PluginManagerTest extends Base
     #[\PHPUnit\Framework\Attributes\DataProvider('restoreObstructions')]
     public function testObstructedRestoreKeepsSourceAndNamesPath(?string $linkTarget, string $toRole, string $relativePath): void
     {
-        $disabled = $this->root . '/modmenu_disabled';
-        mkdir($disabled);
-        $this->manager->setDirectories($this->active, $disabled);
-        $paths = ['active' => $this->active, 'disabled' => $disabled];
+        $paths = ['active' => $this->active, 'disabled' => $this->disabled];
         $fromRole = $toRole === 'active' ? 'disabled' : 'active';
         $this->seedPlugin($paths[$fromRole], 'Alpha', '1.0.0');
         $source = $paths[$fromRole] . '/Alpha';
@@ -2945,7 +2942,7 @@ class PluginManagerTest extends Base
         } catch (ModMenuException $e) {
             $this->assertSame(
                 "Couldn't install Target, and turning its requirements off again failed. ModMenu will try again on the next change: "
-                . 'Target download failed. Could not restore &quot;Beta&quot;: disabled/Beta is in the way. Move it out of the way, then retry.',
+                . 'Target download failed. Could not restore &quot;Beta&quot;: modmenu_disabled/Beta is in the way. Move it out of the way, then retry.',
                 $e->getMessage()
             );
             $this->assertSame($cause, $e->getPrevious());

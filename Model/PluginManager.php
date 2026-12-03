@@ -853,7 +853,8 @@ class PluginManager extends Base
         }
 
         if (@lstat($source) !== false && (is_link($destination) || (@lstat($destination) !== false && ! is_dir($destination)))) {
-            throw new ModMenuException(t('Could not restore "%s": %s is in the way. Move it out of the way, then retry.', $name, basename($to) . '/' . $name));
+            $root = $step['to'] === 'active' ? 'plugins' : 'modmenu_disabled';
+            throw new ModMenuException(t('Could not restore "%s": %s is in the way. Move it out of the way, then retry.', $name, $root . '/' . $name));
         }
         if (! is_dir($destination)) {
             if (@lstat($source) === false) {
