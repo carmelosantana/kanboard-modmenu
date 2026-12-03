@@ -57,7 +57,7 @@ final class LegacyJournal
         }
         if ($adopted?->legacy) {
             // A crash can leave the legacy JSON even after the marker was tombstoned.
-            OperationJournal::adopt($journalDir, $id, $adopted->locks, $adopted->steps(), $keyFile);
+            self::adopt($journalDir, $id, $adopted->locks, $adopted->steps(), $keyFile);
         } elseif (! $hasJournal) {
             self::retireOrphan($marker, $id);
             return true;
@@ -72,7 +72,7 @@ final class LegacyJournal
                 self::syncDirectory(dirname($path));
                 return false;
             }
-            OperationJournal::adopt($journalDir, $id, $locks, $steps, $keyFile);
+            self::adopt($journalDir, $id, $locks, $steps, $keyFile);
         }
 
         self::retireMarker($marker, $id);
@@ -83,6 +83,17 @@ final class LegacyJournal
             self::syncDirectory(dirname($path));
         }
         return true;
+    }
+
+    private static function adopt(string $journalDir, string $id, array $locks, array $steps, string $keyFile): void
+    {
+        try {
+            OperationJournal::adopt($journalDir, $id, $locks, $steps, $keyFile);
+        } catch (JournalDamaged $e) {
+            throw $e;
+        } catch (ModMenuException $e) {
+            throw new ModMenuException(OperationJournal::damagedStuckMessage($id).' '.$e->getMessage(), previous: $e);
+        }
     }
 
     /** @return list<string> */

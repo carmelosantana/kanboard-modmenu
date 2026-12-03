@@ -399,12 +399,12 @@ class PluginManager extends Base
     }
 
     /**
-     * @param array{status: 'complete'|'busy'|'blocked', journals: array<string, array{outcome: string, plugins: list<string>, detail: string}>, changed: bool, cleanup_failed: list<string>}|null $recovery
+     * @param array{status: 'complete'|'busy'|'blocked', journals: array<string, array{outcome: string, plugins: list<string>, detail: string}>, folders: array<string, string>, changed: bool, cleanup_failed: list<string>}|null $recovery
      * @return list<string> Recovery notices for the current request.
      */
     public function recoverInterrupted(?array &$recovery = null): array
     {
-        $recovery = ['status' => 'complete', 'journals' => [], 'changed' => false, 'cleanup_failed' => []];
+        $recovery = ['status' => 'complete', 'journals' => [], 'folders' => [], 'changed' => false, 'cleanup_failed' => []];
         $keyFile = $this->journalKeyFile();
         $stateDir = OperationJournal::stateDir($keyFile);
         $dir = OperationJournal::journalDir($keyFile);
@@ -439,7 +439,7 @@ class PluginManager extends Base
                         $plugins = $this->journalRecoveryPlugins($dir, $id);
                         self::recordRecoveryOutcome($recovery, $id, 'busy', $plugins);
                     }
-                    return self::recoveryMessages($recovery['journals']);
+                    return self::recoveryMessages($recovery);
                 }
 
                 $path = $legacyPath;
@@ -453,50 +453,50 @@ class PluginManager extends Base
                 foreach ($pending as $id) {
                     if (($imports[$id]['outcome'] ?? null) !== 'damaged_stuck') {
                         $this->recoverJournal($dir, $id, $recovery);
+                        if ($recovery['folders'] !== []) {
+                            return self::recoveryMessages($recovery);
+                        }
                     }
                 }
                 $this->removeStaleJournalTemps($dir);
                 // A writer can publish a journal while the initial set is repaired.
                 foreach (array_diff(OperationJournal::pending($dir), $pending) as $id) {
                     $this->recoverJournal($dir, $id, $recovery);
+                    if ($recovery['folders'] !== []) {
+                        break;
+                    }
                 }
             } finally {
                 fclose($lock);
             }
-        } catch (ModMenuException $e) {
-            $detail = $e instanceof JournalDamaged ? self::recoveryPathMessage($path) : $e->getMessage();
-            self::recordRecoveryOutcome($recovery, $path, 'damaged_stuck', [], $detail);
+        } catch (ModMenuException) {
+            self::recordRecoveryFolderFailure($recovery, $path);
         }
-        return self::recoveryMessages($recovery['journals']);
+        return self::recoveryMessages($recovery);
     }
 
-    public static function recoveryBlockMessage(?array $recovery): string
+    private static function recordRecoveryFolderFailure(array &$recovery, string $path): void
     {
-        if ($recovery === null || $recovery['status'] === 'complete') {
-            return '';
-        }
-
-        $blocking = array_filter($recovery['journals'], static fn (array $result): bool =>
-            in_array($result['outcome'], ['busy', 'rollback_blocked', 'damaged_stuck'], true));
-        return implode(' ', self::recoveryMessages($blocking));
+        $recovery['folders'][$path] = self::recoveryPathMessage($path);
+        $recovery['status'] = 'blocked';
     }
 
-    private static function recoveryMessages(array $results): array
+    private static function recoveryMessages(array $recovery): array
     {
         $messages = [];
-        foreach ($results as $id => ['outcome' => $outcome, 'plugins' => $plugins, 'detail' => $detail]) {
+        foreach ($recovery['journals'] as $id => ['outcome' => $outcome, 'plugins' => $plugins, 'detail' => $detail]) {
             $names = $plugins === [] ? e('unknown plugins') : implode(', ', $plugins);
             $messages[] = match ($outcome) {
                 'busy' => t('ModMenu is still repairing an interrupted change (%s). Try again in a moment.', $names),
                 'rollback_blocked' => t("ModMenu couldn't finish rolling back an interrupted change to %s (journal %s): %s Fix that, then open ModMenu's Installed page to retry.", $names, $id, $detail),
                 'cleanup_pending' => t("An interrupted ModMenu change to %s finished, but ModMenu couldn't remove an old copy (journal %s): %s Other plugins can still be changed. ModMenu retries the cleanup on each visit.", $names, $id, $detail),
                 'damaged' => t('A damaged ModMenu journal was set aside: %s', $id),
-                'damaged_stuck' => $detail !== '' ? $detail : t("ModMenu couldn't set aside the damaged journal %s. Move .modmenu-state/journal/%s.php out of the plugins folder, then reload.", $id, $id),
+                'damaged_stuck' => $detail !== '' ? $detail : OperationJournal::damagedStuckMessage((string) $id),
                 'finished' => t('An interrupted ModMenu change was finished: %s.', $names),
                 'rolled_back' => t('An interrupted ModMenu change was rolled back: %s.', $names),
             };
         }
-        return $messages;
+        return array_merge($messages, array_values($recovery['folders']));
     }
 
     private static function recordRecoveryOutcome(array &$recovery, string $id, string $outcome, array $plugins, string $detail = ''): void
@@ -573,9 +573,9 @@ class PluginManager extends Base
                     }
 
                     // Damaged journals are quarantined in their own turn.
-                    $pending = OperationJournal::pendingLocks($dir, $keyFile, [$id], ignoreDamaged: true);
+                    $pending = $this->pendingRecoveryLocks($dir, $keyFile, $id);
                     if ($pending === null) {
-                        self::recordRecoveryOutcome($recovery, $id, 'damaged_stuck', $plugins);
+                        self::recordRecoveryFolderFailure($recovery, OperationJournal::STATE_DIR . '/journal');
                         return;
                     }
                     $overlaps = array_filter($pending, static fn (array $otherKeys): bool => array_intersect($keys, $otherKeys) !== []);
@@ -620,6 +620,11 @@ class PluginManager extends Base
             $this->recovering = false;
             unset($this->ownedJournals[$id]);
         }
+    }
+
+    protected function pendingRecoveryLocks(string $dir, string $keyFile, string $id): ?array
+    {
+        return OperationJournal::pendingLocks($dir, $keyFile, [$id], ignoreDamaged: true);
     }
 
     private function recoveryFolderState(array $plugins): array

@@ -113,6 +113,21 @@ class LegacyJournalTest extends TestCase
         $this->assertSame([], glob($this->journalDir.'/*.tmp'));
     }
 
+    public function testFailedAdoptionReportsTheJournalAndRecoveryAction(): void
+    {
+        $id = $this->beginLegacyMove();
+        // mkdir fails even for root when a path component exceeds the filesystem limit.
+        $unwritable = dirname($this->journalDir).'/'.str_repeat('a', 256);
+
+        $result = LegacyJournal::importAll($this->legacyDir, $this->keyFile, $unwritable);
+
+        $message = "ModMenu couldn't set aside the damaged journal $id. Move .modmenu-state/journal/$id.php out of the plugins folder, then reload.";
+        $this->assertSame('damaged_stuck', $result[$id]['outcome']);
+        $this->assertSame(htmlspecialchars($message).' ModMenu could not write its operation journal.', $result[$id]['detail']);
+        $this->assertFileExists($this->legacyDir.'/'.$id.'.json');
+        $this->assertFileExists($this->markerPath($id));
+    }
+
     private function beginLegacyMove(): string
     {
         $previous = OperationJournalV3::pending($this->legacyDir);

@@ -180,6 +180,11 @@ class OperationJournal
         return true;
     }
 
+    public static function damagedStuckMessage(string $id): string
+    {
+        return t("ModMenu couldn't set aside the damaged journal %s. Move .modmenu-state/journal/%s.php out of the plugins folder, then reload.", $id, $id);
+    }
+
     private static function directoryExists(string $dir): bool
     {
         return SecureFile::inspect(dirname($dir), true, self::damaged(...)) !== null
