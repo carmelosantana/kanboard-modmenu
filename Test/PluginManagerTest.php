@@ -1007,7 +1007,7 @@ class PluginManagerTest extends Base
 
     private function journalKeyFile(): string
     {
-        return $this->active . '/.modmenu-journal.key';
+        return $this->active . '/.modmenu-journal-key.php';
     }
 
     private function activeEntriesWithoutJournalKey(): array
@@ -1246,15 +1246,15 @@ class PluginManagerTest extends Base
     {
         $dir = $this->recoveryJournalDir();
         $key = $this->journalKeyFile();
+        $this->seedPlugin($this->disabled, 'Evil', '1.0.0');
         if ($case === 'foreign key') {
-            OperationJournal::begin($dir, ['Alpha'], $key)->close();
-            $key = $this->root . '/other.key';
+            OperationJournal::begin($dir, ['Evil'], $key)->close();
+            $key = $this->root . '/other-key.php';
         }
 
         // Mutation: take a plugin lock before verifying the key and mac.
-        // The move targets a name with no loadable test plugin.
-        OperationJournal::begin($dir, ['Alpha'], $key)
-            ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
+        OperationJournal::begin($dir, ['Evil'], $key)
+            ->record(['op' => 'move', 'name' => 'Evil', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
         [$id] = OperationJournal::pending($dir);
         $path = $dir . '/' . $id . '.json';
         if ($case === 'missing key') {
@@ -1274,7 +1274,8 @@ class PluginManagerTest extends Base
         $manager = (new LockOrderSpyPluginManager($this->container))->setDirectories($this->active, $this->disabled);
         $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $manager->recoverInterrupted());
         $this->assertSame([], $manager->acquired);
-        $this->assertSame([], $manager->installedMap());
+        $this->assertDirectoryExists($this->disabled . '/Evil');
+        $this->assertDirectoryDoesNotExist($this->active . '/Evil');
         $this->assertSame([], OperationJournal::pending($dir));
         $this->assertFileExists($dir . '/' . $id . '.invalid');
         if ($case === 'missing key') {
@@ -1289,20 +1290,29 @@ class PluginManagerTest extends Base
         }
     }
 
-    public function testActivationStopsWhenJournalKeyCannotBeCreated(): void
+    /** @dataProvider unusableJournalKeyPaths */
+    #[\PHPUnit\Framework\Attributes\DataProvider('unusableJournalKeyPaths')]
+    public function testActivationStopsWhenJournalKeyCannotBeCreated(string $path): void
     {
         $dir = $this->recoveryJournalDir();
-        $this->container['modMenuJournalKeyFile'] = $this->root . '/absent/key';
+        $this->container['modMenuJournalKeyFile'] = $keyFile = $this->root . '/' . $path;
         $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
         try {
             $this->manager->resolveAndActivate('Alpha', 'enable', '', []);
-            $this->fail('Expected a missing key directory to stop activation.');
+            $this->fail('Expected an unusable key path to stop activation.');
         } catch (ModMenuException $e) {
-            $this->assertSame('ModMenu could not write its operation journal.', $e->getMessage());
+            $this->assertSame('ModMenu could not create its journal key in the plugins folder.', $e->getMessage());
         }
         $this->assertSame('disabled', $this->manager->installedMap()['Alpha']['status']);
         $this->assertSame([], OperationJournal::pending($dir));
+        $this->assertFileDoesNotExist($keyFile);
         $this->assertFileDoesNotExist($this->journalKeyFile());
+    }
+
+    public static function unusableJournalKeyPaths(): iterable
+    {
+        yield 'missing directory' => ['absent/key.php'];
+        yield 'non-PHP override' => ['custom.key'];
     }
 
     public function testJournalKeyLivesInActiveDirectoryAndSurvivesUninstall(): void
@@ -1312,7 +1322,7 @@ class PluginManagerTest extends Base
         $this->manager->resolveAndActivate('Alpha', 'enable', '', []);
 
         $this->assertFileExists($this->journalKeyFile());
-        $this->assertFileDoesNotExist(dirname($dir) . '/.modmenu-journal.key');
+        $this->assertFileDoesNotExist(dirname($dir) . '/' . OperationJournal::KEY_FILE);
         $this->assertSame(['Alpha'], array_keys($this->manager->installedMap()));
         $this->assertSame(['Alpha'], array_column($this->manager->listInstalled(), 'name'));
 
@@ -1324,7 +1334,7 @@ class PluginManagerTest extends Base
     public function testJournalWriteAndRecoveryUseTheConfiguredKeyFile(): void
     {
         $dir = $this->recoveryJournalDir();
-        $key = $this->root . '/custom.key';
+        $key = $this->root . '/custom-key.php';
         $this->container['modMenuJournalKeyFile'] = $key;
         $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
         $this->manager->resolveAndActivate('Alpha', 'enable', '', []);
@@ -1543,7 +1553,7 @@ class PluginManagerTest extends Base
                 $this->fail('Expected archive metadata to stop migration.');
             } catch (ModMenuException $e) {
                 $this->assertStringStartsWith("Couldn't migrate ShadcnTheme to Harbor, so nothing changed.", $e->getMessage());
-                $this->assertSame(['.', '..', '.modmenu-journal.key', 'OtherTheme', 'ShadcnTheme'], scandir($this->active));
+                $this->assertSame(['.', '..', OperationJournal::KEY_FILE, 'OtherTheme', 'ShadcnTheme'], scandir($this->active));
                 $this->assertSame(['.', '..', 'Extra', 'Foundation'], scandir($this->disabled));
             }
         }

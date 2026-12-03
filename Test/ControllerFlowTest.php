@@ -729,7 +729,7 @@ class ControllerFlowTest extends Base
         mkdir($root . '/state', 0700);
         mkdir($root . '/disabled');
         rename($root . '/active/ShadcnTheme', $root . '/disabled/ShadcnTheme');
-        OperationJournal::begin(OperationJournal::defaultDir($this->container), ['ShadcnTheme'], $root . '/active/.modmenu-journal.key')
+        OperationJournal::begin(OperationJournal::defaultDir($this->container), ['ShadcnTheme'], $root . '/active/' . OperationJournal::KEY_FILE)
             ->record(['op' => 'move', 'name' => 'ShadcnTheme', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
         return $manager;
     }

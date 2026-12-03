@@ -13,10 +13,12 @@ use Pimple\Container;
  */
 final class OperationJournal
 {
-    public const KEY_FILE = '.modmenu-journal.key';
+    public const KEY_FILE = '.modmenu-journal-key.php';
 
     private const VERSION = 2;
     private const KEY_BYTES = 32;
+    private const KEY_GUARD = "<?php exit; ?>\n";
+    private const KEY_TEMP_SUFFIX = '.tmp.php';
 
     private function __construct(
         private readonly string $dir,
@@ -42,10 +44,10 @@ final class OperationJournal
             $key = self::readKey($keyFile);
             if ($key === null) {
                 self::publishKey($keyFile);
-                $key = self::readKey($keyFile) ?? throw new JournalDamaged();
+                $key = self::readKey($keyFile) ?? throw self::keyCreateFailed();
             }
         } catch (JournalDamaged) {
-            throw self::writeFailed();
+            throw self::keyCreateFailed();
         }
         // Another worker may have just published the key. Sync the directory
         // before publishing any journal signed with it.
@@ -175,7 +177,7 @@ final class OperationJournal
         $temp = $path.'.tmp';
         $document = self::document($this->id, $this->locks, $steps);
         $document['mac'] = self::mac($document, $this->key);
-        self::writeTemp($temp, json_encode($document, JSON_THROW_ON_ERROR));
+        self::writeTemp($temp, json_encode($document, JSON_THROW_ON_ERROR), self::writeFailed(...));
         if (! @rename($temp, $path)) {
             @unlink($temp);
             throw self::writeFailed();
@@ -200,36 +202,75 @@ final class OperationJournal
 
     private static function readKey(string $path): ?string
     {
+        if (! str_ends_with($path, '.php')) {
+            throw new JournalDamaged();
+        }
+        self::removeStaleKeyTemps($path);
+
         $stat = SecureFile::inspect($path, false, self::damaged(...));
         if ($stat === null) {
             return null;
         }
-        if (($stat['mode'] & 07777) !== 0600 || $stat['size'] !== self::KEY_BYTES
+        $guardLength = strlen(self::KEY_GUARD);
+        $length = $guardLength + self::KEY_BYTES * 2;
+        if (($stat['mode'] & 07777) !== 0600 || $stat['size'] !== $length
             || ($handle = @fopen($path, 'rb')) === false) {
             throw new JournalDamaged();
         }
         try {
-            $key = SecureFile::sameFile($handle, $stat) ? @stream_get_contents($handle, self::KEY_BYTES + 1) : false;
+            $contents = SecureFile::sameFile($handle, $stat) ? @stream_get_contents($handle, $length + 1) : false;
         } finally {
             fclose($handle);
         }
-        if ($key === false || strlen($key) !== self::KEY_BYTES) {
+        if ($contents === false || strlen($contents) !== $length || ! str_starts_with($contents, self::KEY_GUARD)) {
             throw new JournalDamaged();
         }
-        return $key;
+        $hex = substr($contents, $guardLength);
+        if (preg_match('/\A[0-9a-f]+\z/', $hex) !== 1) {
+            throw new JournalDamaged();
+        }
+        return hex2bin($hex);
     }
 
     private static function publishKey(string $path): void
     {
-        $temp = $path.'.'.bin2hex(random_bytes(8)).'.tmp';
-        self::writeTemp($temp, random_bytes(self::KEY_BYTES));
+        if (! function_exists('link')) {
+            throw self::keyCreateFailed();
+        }
+        $temp = self::keyTempPrefix($path).bin2hex(random_bytes(8)).self::KEY_TEMP_SUFFIX;
+        self::writeTemp($temp, self::KEY_GUARD.bin2hex(random_bytes(self::KEY_BYTES)), self::keyCreateFailed(...));
         // link() publishes the complete key only if the destination is absent.
         // The caller reads the winner's file even if this link failed.
         @link($temp, $path);
         @unlink($temp);
     }
 
-    private static function writeTemp(string $temp, string $contents): void
+    private static function keyTempPrefix(string $path): string
+    {
+        return substr($path, 0, -4).'.';
+    }
+
+    private static function removeStaleKeyTemps(string $path): void
+    {
+        $dir = dirname($path);
+        $prefix = basename(self::keyTempPrefix($path));
+        $pattern = '/\A'.preg_quote($prefix, '/').'[0-9a-f]{16}'.preg_quote(self::KEY_TEMP_SUFFIX, '/').'\z/';
+        $cutoff = time() - 3600;
+        foreach (@scandir($dir) ?: [] as $file) {
+            if (preg_match($pattern, $file) !== 1) {
+                continue;
+            }
+            $temp = $dir.'/'.$file;
+            clearstatcache(true, $temp);
+            $stat = @lstat($temp);
+            if ($stat !== false && ($stat['mode'] & 0170000) === 0100000 && $stat['mtime'] < $cutoff) {
+                @unlink($temp);
+            }
+        }
+    }
+
+    /** @param callable(): ModMenuException $failed */
+    private static function writeTemp(string $temp, string $contents, callable $failed): void
     {
         $mask = umask(0077);
         try {
@@ -238,7 +279,7 @@ final class OperationJournal
             umask($mask);
         }
         if ($handle === false) {
-            throw self::writeFailed();
+            throw $failed();
         }
 
         $written = @chmod($temp, 0600)
@@ -248,7 +289,7 @@ final class OperationJournal
         $closed = @fclose($handle);
         if (! $written || ! $closed) {
             @unlink($temp);
-            throw self::writeFailed();
+            throw $failed();
         }
     }
 
@@ -340,5 +381,10 @@ final class OperationJournal
     private static function writeFailed(): ModMenuException
     {
         return new ModMenuException(t('ModMenu could not write its operation journal.'));
+    }
+
+    private static function keyCreateFailed(): ModMenuException
+    {
+        return new ModMenuException(t('ModMenu could not create its journal key in the plugins folder.'));
     }
 }

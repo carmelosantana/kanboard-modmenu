@@ -10,6 +10,7 @@ use Pimple\Container;
 class OperationJournalTest extends TestCase
 {
     private const FIXTURE_KEY = '0123456789abcdef0123456789abcdef';
+    private const KEY_GUARD = "<?php exit; ?>\n";
     private const ID = '0123456789abcdef';
     private const LOCKS = ['Legacy', 'Successor'];
     private const REMOVE = ['op' => 'remove_copy', 'name' => 'Successor', 'role' => 'disabled', 'activated' => false];
@@ -23,7 +24,7 @@ class OperationJournalTest extends TestCase
     {
         $this->root = sys_get_temp_dir().'/modmenu-journal-'.bin2hex(random_bytes(8));
         $this->dir = $this->root.'/journal';
-        $this->keyFile = $this->root.'/.modmenu-journal.key';
+        $this->keyFile = $this->root.'/.modmenu-journal-key.php';
         mkdir($this->root, 0700);
     }
 
@@ -60,7 +61,7 @@ class OperationJournalTest extends TestCase
         [$id] = $ids;
         $this->assertMatchesRegularExpression('/\A[0-9a-f]{16}\z/', $id);
         $this->assertJsonStringEqualsJsonString(
-            self::document($id, [], key: file_get_contents($this->keyFile)),
+            self::document($id, [], key: $this->readFixtureKey()),
             file_get_contents($this->dir.'/'.$id.'.json')
         );
 
@@ -99,7 +100,7 @@ class OperationJournalTest extends TestCase
         $old = fopen($file, 'rb');
         try {
             $journal->record(self::REMOVE);
-            $this->assertJsonStringEqualsJsonString(self::document($id, [], key: file_get_contents($this->keyFile)), stream_get_contents($old));
+            $this->assertJsonStringEqualsJsonString(self::document($id, [], key: $this->readFixtureKey()), stream_get_contents($old));
         } finally {
             fclose($old);
         }
@@ -250,7 +251,6 @@ class OperationJournalTest extends TestCase
             $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
             $this->assertSame(0700, fileperms($this->dir) & 0777);
             $this->assertSame(0600, fileperms($this->keyFile) & 07777);
-            $this->assertSame(32, filesize($this->keyFile));
             [$id] = OperationJournal::pending($this->dir);
             $file = $this->dir.'/'.$id.'.json';
             $this->assertSame(0600, fileperms($file) & 0777);
@@ -260,6 +260,51 @@ class OperationJournalTest extends TestCase
         } finally {
             umask($mask);
         }
+    }
+
+    public function testPublishedKeyHasAnExactPhpGuardAndLowercaseHexPayload(): void
+    {
+        // Mutation: publish the random key as raw bytes or omit the PHP guard.
+        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        $contents = file_get_contents($this->keyFile);
+        $this->assertStringStartsWith(self::KEY_GUARD, $contents);
+        $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', substr($contents, strlen(self::KEY_GUARD)));
+    }
+
+    /** @dataProvider keyTempSweepEntryPoints */
+    #[DataProvider('keyTempSweepEntryPoints')]
+    public function testKeyAccessRemovesOnlyStaleKeyTemps(string $entryPoint): void
+    {
+        // Mutations: omit the sweep, sweep only on creation, or remove fresh temps.
+        if ($entryPoint === 'load') {
+            OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+            [$id] = OperationJournal::pending($this->dir);
+        }
+        $stale = $this->root.'/.modmenu-journal-key.0123456789abcdef.tmp.php';
+        $fresh = $this->root.'/.modmenu-journal-key.fedcba9876543210.tmp.php';
+        $unrelated = $this->root.'/.modmenu-journal-key.unrelated.tmp.php';
+        $guardedKey = self::KEY_GUARD.bin2hex(self::FIXTURE_KEY);
+        foreach ([$stale, $fresh, $unrelated] as $file) {
+            file_put_contents($file, $guardedKey);
+            chmod($file, 0600);
+            touch($file, time() - ($file === $fresh ? 1800 : 7200));
+        }
+
+        if ($entryPoint === 'load') {
+            OperationJournal::load($this->dir, $id, $this->keyFile);
+        } else {
+            OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        }
+
+        $this->assertFileDoesNotExist($stale);
+        $this->assertFileExists($fresh);
+        $this->assertFileExists($unrelated);
+    }
+
+    public static function keyTempSweepEntryPoints(): iterable
+    {
+        yield 'creating a key' => ['begin'];
+        yield 'reading a key' => ['load'];
     }
 
     public function testCloseReportsAnUnlinkFailure(): void
@@ -284,7 +329,7 @@ class OperationJournalTest extends TestCase
     #[DataProvider('unsafeKeys')]
     public function testUnsafeKeysAreRefusedForWritingAndLoading(string $case): void
     {
-        // Mutation: omit key file type, mode, size or ownership validation.
+        // Mutation: omit key file type, mode, size, ownership, guard or hex validation.
         $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         $journal->record(self::REMOVE);
         [$id] = OperationJournal::pending($this->dir);
@@ -302,6 +347,18 @@ class OperationJournalTest extends TestCase
             case 'wrong size':
                 file_put_contents($this->keyFile, $key.'x');
                 break;
+            case 'unguarded key':
+                file_put_contents($this->keyFile, self::FIXTURE_KEY);
+                break;
+            case 'wrong guard':
+                file_put_contents($this->keyFile, '!'.substr($key, 1));
+                break;
+            case 'non-hex key':
+                file_put_contents($this->keyFile, substr($key, 0, -1).'g');
+                break;
+            case 'uppercase hex':
+                file_put_contents($this->keyFile, substr($key, 0, -1).'A');
+                break;
             case 'wrong owner':
                 if (! function_exists('posix_geteuid') || posix_geteuid() !== 0 || ! @chown($this->keyFile, 65534)) {
                     $this->markTestSkipped('Changing key ownership requires root with chown permission.');
@@ -318,7 +375,7 @@ class OperationJournalTest extends TestCase
 
     public static function unsafeKeys(): iterable
     {
-        foreach (['symlink', 'wrong mode', 'wrong size', 'wrong owner'] as $case) {
+        foreach (['symlink', 'wrong mode', 'wrong size', 'unguarded key', 'wrong guard', 'non-hex key', 'uppercase hex', 'wrong owner'] as $case) {
             yield $case => [$case];
         }
     }
@@ -357,7 +414,7 @@ class OperationJournalTest extends TestCase
         }
 
         $this->assertTrue(pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0);
-        $this->assertSame(['.modmenu-journal.key', 'journal'], array_values(array_diff(scandir($this->root), ['.', '..'])));
+        $this->assertSame([basename($this->keyFile), 'journal'], array_values(array_diff(scandir($this->root), ['.', '..'])));
         $locks = [];
         foreach (OperationJournal::pending($this->dir) as $id) {
             $locks[] = OperationJournal::load($this->dir, $id, $this->keyFile)->locks;
@@ -382,8 +439,13 @@ class OperationJournalTest extends TestCase
 
     private function writeFixtureKey(): void
     {
-        file_put_contents($this->keyFile, self::FIXTURE_KEY);
+        file_put_contents($this->keyFile, self::KEY_GUARD.bin2hex(self::FIXTURE_KEY));
         chmod($this->keyFile, 0600);
+    }
+
+    private function readFixtureKey(): string
+    {
+        return hex2bin(substr(file_get_contents($this->keyFile), strlen(self::KEY_GUARD)));
     }
 
     private static function document(string $id, array $steps, array $overrides = [], string $key = self::FIXTURE_KEY): string
