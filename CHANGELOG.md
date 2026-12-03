@@ -27,6 +27,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - ModMenu refuses a named install without a directory entry because it can't verify the download.
 - ModMenu refuses an update step if the plugin is no longer installed and reports “The dependency plan changed; try again.”
 - Installed and Browse warn when Kanboard's built-in plugin installer is enabled because ModMenu's locks cover only its own changes.
+- Recovery journals are signed with a key kept in the plugins folder (`.modmenu-journal-key.php`), and each open change has a marker there. A journal that is unsigned, signed with another key, replayed after it closed, or missing its marker is set aside as `<id>.invalid` and never run.
+- A dependency plan that would install or update ModMenu itself is refused before any change; update ModMenu first, then retry. This includes updating a plugin whose new version needs a newer ModMenu.
+- After a recovery on Installed or Browse changes plugins, the page reloads once so it renders with the restored plugins.
+- If the plugins folder is replaced while a change is pending (for example a container upgrade), the pending journal is set aside rather than rolled back.
 
 ---
 

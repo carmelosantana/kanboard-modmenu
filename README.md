@@ -174,12 +174,13 @@ or an install that resolves requirements or conflicts. After an interruption, op
 ModMenu reports when it rolls back a change or finishes cleanup for a completed
 change. If rollback or cleanup cannot finish, ModMenu keeps the journal and retries
 on a later visit or change. ModMenu sets aside a damaged journal as `<id>.invalid`
-in the journal folder for manual inspection and flashes its ID.
+in the journal folder (`data/modmenu/journal/` by default) for manual inspection
+and flashes its ID.
 
 ModMenu signs journals with the `.modmenu-journal-key.php` key in the plugins
 folder. Each open change leaves a `.modmenu-journal-open-<id>.php` marker in that
-folder. Both files are safe to leave in place. If you delete the key while a
-change is pending, ModMenu sets that journal aside.
+folder. Both files are safe to leave in place. If you delete the key, or a
+change's marker, while that change is pending, ModMenu sets its journal aside.
 
 If an install fails, ModMenu disables the requirements it installed or enabled and
 keeps their files. Requirements it updated keep the newer version. ModMenu also
