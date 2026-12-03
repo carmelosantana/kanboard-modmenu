@@ -813,11 +813,13 @@ class ControllerFlowTest extends Base
             $this->assertSame([], OperationJournal::pending($dir));
         } else {
             $before = OperationJournal::pending($dir);
-            OperationJournal::begin($dir, ['Foundation'], $this->journalKeyFile());
-            $live = array_values(array_diff(OperationJournal::pending($dir), $before));
             $holder = (new PluginManager($this->container))->setDirectories($root . '/active', $root . '/disabled');
-
-            $holder->withPluginLocks(['Foundation'], fn () => $controller->$action());
+            $live = $holder->withPluginLocks(['Foundation'], function () use ($dir, $before, $controller, $action): array {
+                OperationJournal::begin($dir, ['Foundation'], $this->journalKeyFile());
+                $live = array_values(array_diff(OperationJournal::pending($dir), $before));
+                $controller->$action();
+                return $live;
+            });
 
             $this->assertSame($live, OperationJournal::pending($dir));
         }
@@ -966,6 +968,40 @@ class ControllerFlowTest extends Base
         $this->assertSame([], OperationJournal::pending($this->recoveryJournalDir()));
         $this->assertStringContainsString('Plugin disabled.', $this->flashes['success']);
         $this->assertStringContainsString('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes['success']);
+    }
+
+    public function testControllerRefusesChangeWhenJournalAppearsAfterRecovery(): void
+    {
+        $manager = new class ($this->container) extends PluginManager {
+            public Closure $afterRecovery;
+
+            public function recoverInterrupted(?array &$recovery = null): array
+            {
+                $messages = parent::recoverInterrupted($recovery);
+                ($this->afterRecovery)($recovery);
+                return $messages;
+            }
+        };
+        $this->migrationFixture(manager: $manager);
+        $root = $this->migrationFixtureRoot;
+        $manager->afterRecovery = function (array $recovery) use ($root): void {
+            $this->assertSame('complete', $recovery['status']);
+            $writer = (new PluginManager($this->container))->setDirectories($root . '/active', $root . '/disabled');
+            $writer->withPluginLocks(['ShadcnTheme'], function () use ($root, $writer): void {
+                $journal = (new ReflectionMethod(PluginManager::class, 'beginJournal'))->invoke($writer, ['ShadcnTheme']);
+                $journal->record(['op' => 'move', 'name' => 'ShadcnTheme', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
+                mkdir($root . '/disabled');
+                $this->assertTrue(rename($root . '/active/ShadcnTheme', $root . '/disabled/ShadcnTheme'));
+            });
+        };
+        $this->post(['name' => 'ShadcnTheme']);
+
+        $this->controller($manager)->enable();
+
+        $this->assertSame(['failure' => "ShadcnTheme has an interrupted ModMenu change that must be repaired first. Open ModMenu's Installed page to retry the repair."], $this->flashes);
+        $this->assertSame('disabled', $manager->installedMap()['ShadcnTheme']['status']);
+        $this->assertDirectoryDoesNotExist($root . '/active/ShadcnTheme');
+        $this->assertCount(1, OperationJournal::pending($this->recoveryJournalDir()));
     }
 
     public function testFailedRecoveryBlocksInstallUntilTheNextPostCanRecover(): void

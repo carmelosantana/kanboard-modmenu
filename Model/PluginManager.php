@@ -22,6 +22,7 @@ class PluginManager extends Base
 {
     const SELF = 'ModMenu';
     const MIGRATION_PLAN_CHANGED = 1;
+    const PLUGIN_RECOVERY_PENDING = 3;
     const MIGRATION_PLAN_CHANGED_MESSAGE = 'The plan changed since you confirmed it. Review it again.';
     const MIGRATION_SELF_UPDATE_MESSAGE = "A migration can't update ModMenu itself. Update ModMenu first, then migrate.";
     const DEPENDENCY_SELF_UPDATE_MESSAGE = 'Update ModMenu first, then retry this change.';
@@ -51,6 +52,9 @@ class PluginManager extends Base
 
     /** @var array<string, resource> Plugin locks held by withPluginLocks, keyed by PluginName::key(). */
     private array $heldLocks = [];
+
+    private array $ownedJournals = [];
+    private bool $recovering = false;
 
     /** @var array<string, string> Aside IDs for journalled enable/disable calls. */
     private array $moveAsides = [];
@@ -366,7 +370,7 @@ class PluginManager extends Base
             $rolledBack = count($errors) === 1;
             if ($rolledBack) {
                 try {
-                    $journal->close();
+                    $this->closeJournal($journal);
                 } catch (\Throwable $closeError) {
                     $errors[] = $closeError->getMessage();
                 }
@@ -381,7 +385,7 @@ class PluginManager extends Base
         $this->journalRecorded(['op' => 'commit']);
         try {
             $this->finalizeMigration($journal);
-            $journal->close();
+            $this->closeJournal($journal);
         } catch (\Throwable) {
             $this->migrationCleanupPending = true;
         }
@@ -499,26 +503,29 @@ class PluginManager extends Base
 
     private function recoverJournal(string $dir, string $id, array &$recovery): ?string
     {
+        $keyFile = $this->journalKeyFile();
         try {
-            $plugins = OperationJournal::load($dir, $id, $this->journalKeyFile())->locks;
+            $plugins = OperationJournal::load($dir, $id, $keyFile)->locks;
         } catch (JournalDamaged) {
             return $this->quarantineDamagedJournal($dir, $id, [], $recovery);
         }
 
+        $keys = array_map(PluginName::key(...), $plugins);
+        if (array_intersect($keys, array_keys($this->heldLocks)) !== []) {
+            self::blockRecovery($recovery, 'busy', $plugins);
+            return null;
+        }
+
         $names = implode(', ', $plugins);
         $committed = false;
+        $this->recovering = true;
+        $this->ownedJournals[$id] = true;
         try {
-            $keys = array_map(PluginName::key(...), $plugins);
-            if (array_intersect($keys, array_keys($this->heldLocks)) !== []) {
-                self::blockRecovery($recovery, 'busy', $plugins);
-                return null;
-            }
-
-            return $this->withPluginLocks($plugins, function () use ($dir, $id, $plugins, $names, $keys, &$committed, &$recovery): ?string {
+            return $this->withPluginLocks($plugins, function () use ($dir, $id, $keyFile, $plugins, $names, $keys, &$committed, &$recovery): ?string {
                 $before = null;
                 try {
                     // Reload under the plugin locks. The writer may have updated or closed the journal.
-                    $journal = OperationJournal::load($dir, $id, $this->journalKeyFile());
+                    $journal = OperationJournal::load($dir, $id, $keyFile);
                     if ($journal->locks !== $plugins) {
                         throw new JournalDamaged();
                     }
@@ -527,6 +534,17 @@ class PluginManager extends Base
                         if (isset($step['name']) && ! in_array(PluginName::key($step['name']), $keys, true)) {
                             throw new JournalDamaged();
                         }
+                    }
+
+                    // Damaged journals are quarantined in their own turn.
+                    $pending = OperationJournal::pendingLocks($dir, $keyFile, [$id], ignoreDamaged: true);
+                    if ($pending === null) {
+                        throw new ModMenuException(t('ModMenu could not read its operation journals.'));
+                    }
+                    $overlaps = array_filter($pending, static fn (array $otherKeys): bool => array_intersect($keys, $otherKeys) !== []);
+                    if ($overlaps !== []) {
+                        self::blockRecovery($recovery, 'failed', $plugins);
+                        return t('ModMenu could not recover journal %s because it shares plugin locks with other pending journals (%s).', $id, implode(', ', array_keys($overlaps)));
                     }
 
                     // The steps carry the actual folder spelling, which can differ from the lock names.
@@ -542,7 +560,7 @@ class PluginManager extends Base
                             $this->undoStep($step);
                         }
                     }
-                    $journal->close();
+                    $this->closeJournal($journal);
                 } catch (JournalDamaged) {
                     return $this->quarantineDamagedJournal($dir, $id, $plugins, $recovery);
                 } finally {
@@ -567,6 +585,9 @@ class PluginManager extends Base
                 return t('An interrupted ModMenu change finished. ModMenu will retry cleanup on the next visit or change: %s', $names);
             }
             return e("Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: %s", $names);
+        } finally {
+            $this->recovering = false;
+            unset($this->ownedJournals[$id]);
         }
     }
 
@@ -688,7 +709,15 @@ class PluginManager extends Base
         }
 
         $keyFile = $this->journalKeyFile();
-        return OperationJournal::begin(OperationJournal::journalDir($keyFile), array_values($lockNames), $keyFile);
+        $journal = OperationJournal::begin(OperationJournal::journalDir($keyFile), array_values($lockNames), $keyFile);
+        $this->ownedJournals[$journal->id] = true;
+        return $journal;
+    }
+
+    private function closeJournal(OperationJournal $journal): void
+    {
+        $journal->close();
+        unset($this->ownedJournals[$journal->id]);
     }
 
     private function journalKeyFile(): string
@@ -1271,6 +1300,7 @@ class PluginManager extends Base
         ksort($byKey, SORT_STRING);
 
         $acquired = [];
+        $ownedBefore = $this->ownedJournals;
         try {
             foreach ($byKey as $key => $name) {
                 $lock = $this->acquirePluginLock($name);
@@ -1281,6 +1311,8 @@ class PluginManager extends Base
             }
             return $operation();
         } finally {
+            // An unfinished journal becomes pending for admission when its operation exits.
+            $this->ownedJournals = array_intersect_key($this->ownedJournals, $ownedBefore);
             foreach (array_reverse($acquired) as $key) {
                 fclose($this->heldLocks[$key]);
                 unset($this->heldLocks[$key]);
@@ -1321,7 +1353,8 @@ class PluginManager extends Base
             return null;
         }
         $lockFailed = static fn () => new ModMenuException(t('Could not lock "%s" for installation.', $name));
-        $lockDir = OperationJournal::lockDir($this->journalKeyFile());
+        $keyFile = $this->journalKeyFile();
+        $lockDir = OperationJournal::lockDir($keyFile);
         SecureFile::ensureDir(dirname($lockDir), $lockFailed, $lockFailed);
         SecureFile::ensureDir($lockDir, $lockFailed, $lockFailed);
         $lock = SecureFile::openLockFile($lockDir . '/' . hash('sha256', $key) . '.lock', $lockFailed, $lockFailed);
@@ -1332,6 +1365,17 @@ class PluginManager extends Base
                 throw new ModMenuException(t('%s is busy with another ModMenu action. Try again in a moment.', $name), self::PLUGIN_LOCK_BUSY);
             }
             throw $lockFailed();
+        }
+
+        if (! $this->recovering) {
+            $pending = OperationJournal::pendingLocks(OperationJournal::journalDir($keyFile), $keyFile, array_keys($this->ownedJournals));
+            if ($pending === null || array_any($pending, static fn (array $keys): bool => in_array($key, $keys, true))) {
+                fclose($lock);
+                throw new ModMenuException(
+                    e("%s has an interrupted ModMenu change that must be repaired first. Open ModMenu's Installed page to retry the repair.", htmlspecialchars($name)),
+                    self::PLUGIN_RECOVERY_PENDING
+                );
+            }
         }
 
         return $lock;
@@ -2052,7 +2096,7 @@ class PluginManager extends Base
             }
 
             try {
-                $journal->close();
+                $this->closeJournal($journal);
             } catch (\Throwable $closeError) {
                 $errors[] = $closeError instanceof ModMenuException ? $closeError->getMessage() : htmlspecialchars($closeError->getMessage());
             }
@@ -2069,7 +2113,7 @@ class PluginManager extends Base
 
         $this->journalRecorded(['op' => 'commit']);
         try {
-            $journal->close();
+            $this->closeJournal($journal);
         } catch (ModMenuException) {
             // Recovery can close the committed journal on the next visit or change.
         }

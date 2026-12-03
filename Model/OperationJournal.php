@@ -23,7 +23,7 @@ final class OperationJournal
 
     private function __construct(
         private readonly string $dir,
-        private readonly string $id,
+        public readonly string $id,
         private readonly string $key,
         public readonly array $locks,
         private array $steps = [],
@@ -195,6 +195,35 @@ final class OperationJournal
         }
 
         return $ids;
+    }
+
+    /**
+     * @param list<string|int> $exceptIds IDs owned by the caller.
+     * @return array<list<string>>|null Lock keys by journal ID, or null if the scan is unsafe.
+     */
+    public static function pendingLocks(string $dir, string $keyFile, array $exceptIds, bool $ignoreDamaged = false): ?array
+    {
+        try {
+            $ids = self::pending($dir);
+        } catch (JournalDamaged) {
+            return null;
+        }
+
+        $except = array_fill_keys($exceptIds, true);
+        $locks = [];
+        foreach ($ids as $id) {
+            if (isset($except[$id])) {
+                continue;
+            }
+            try {
+                $locks[$id] = array_map(PluginName::key(...), self::load($dir, $id, $keyFile)->locks);
+            } catch (JournalDamaged) {
+                if (! $ignoreDamaged) {
+                    return null;
+                }
+            }
+        }
+        return $locks;
     }
 
     public static function load(string $dir, string $id, string $keyFile): self
