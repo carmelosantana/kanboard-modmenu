@@ -471,6 +471,40 @@ class DependencyResolverTest extends Base
         $this->assertTrue($this->resolver->resolveForward([$this->dep('Public')], 'requires', $map, $catalog, self::SOURCE_A)['satisfied']);
     }
 
+    public function testPrivateDependantCannotResolveAReplacementForACurrentPublicPlugin(): void
+    {
+        $catalog = [
+            'X' => ['version' => '1.0.0', 'download' => 'https://x/x.zip'],
+            'Y' => $this->privateEntry(self::SOURCE_A, ['replaces' => ['X']]),
+        ];
+
+        $forward = $this->resolver->resolveForward([$this->dep('X', '1.0.0')], 'requires', [], $catalog, self::SOURCE_A);
+        $requirement = $forward['deps'][0];
+
+        $this->assertFalse($forward['satisfied']);
+        $this->assertSame('X', $requirement['plugin']);
+        $this->assertSame('unresolvable', $requirement['action']);
+        $this->assertNull($requirement['download']);
+        $this->assertSame('1.0.0', $requirement['min_version']);
+        $this->assertArrayNotHasKey('satisfied_by', $requirement);
+    }
+
+    public function testPrivateDependencyCannotPlanAReplacementForACurrentPublicPlugin(): void
+    {
+        $catalog = [
+            'X' => ['version' => '1.0.0', 'download' => 'https://x/x.zip'],
+            'Y' => $this->privateEntry(self::SOURCE_A, ['replaces' => ['X']]),
+            'Mine' => $this->privateEntry(self::SOURCE_A, ['requires' => [$this->dep('X', '1.0.0')]]),
+        ];
+
+        $plan = $this->resolver->resolveClosure([$this->dep('Mine')], [], $catalog);
+
+        $this->assertSame([
+            ['plugin' => 'X', 'action' => 'unresolvable', 'download' => null, 'min_version' => '1.0.0', 'reason' => 'Install it yourself first'],
+            ['plugin' => 'Mine', 'action' => 'install', 'download' => 'https://x/p.zip', 'min_version' => null],
+        ], $plan);
+    }
+
     public function testPrivateDependencyRestrictsItsOwnRequirementsToItsSource()
     {
         $catalog = [

@@ -48,10 +48,10 @@ class DependencyResolver extends Base
     /**
      * Prefer an installed successor, with an active one ahead of a disabled one.
      * Honor directory `replaces` claims only if the original is unlisted or
-     * deprecated with a successor. This prevents a lower-priority source from
-     * redirecting a current, listed requirement (Kanboard #7412).
+     * deprecated with a successor in the merged catalog (Kanboard #7412).
+     * Directory candidates come from $catalog, which can be source-scoped.
      */
-    public static function successorFor(string $name, array $installedMap, array $catalog): ?string
+    public static function successorFor(string $name, array $installedMap, array $catalog, ?array $fullCatalog = null): ?string
     {
         if ($name === '') {
             return null;
@@ -65,8 +65,11 @@ class DependencyResolver extends Base
             if ($successor !== null && ! PluginName::same($successor, $name)) {
                 $candidates[$successor] = true;
             }
-            if ($source === 'catalog' && $original !== null && $deprecated === null) {
-                continue;
+            if ($source === 'catalog') {
+                $listedOriginal = $original ?? self::entry($fullCatalog ?? [], $name);
+                if ($listedOriginal !== null && PluginManager::normalizeDeprecated($listedOriginal['deprecated'] ?? null) === null) {
+                    continue;
+                }
             }
             foreach ($entries as $candidate => $entry) {
                 if (! PluginName::same((string) $candidate, $name) && self::listsName(PluginManager::normalizeReplaces($entry['replaces'] ?? []), $name)) {
@@ -97,8 +100,9 @@ class DependencyResolver extends Base
 
     /**
      * Classify one dependency into a status + the action needed to satisfy it.
+     * Pass the merged catalog as $fullCatalog when $catalog is source-scoped.
      */
-    public static function classify(array $dep, array $installedMap, array $catalog): array
+    public static function classify(array $dep, array $installedMap, array $catalog, ?array $fullCatalog = null): array
     {
         $name   = (string) ($dep['plugin'] ?? '');
         $min    = isset($dep['min_version']) && $dep['min_version'] !== '' ? (string) $dep['min_version'] : null;
@@ -111,7 +115,7 @@ class DependencyResolver extends Base
         $display   = $folder ?? PluginName::find($catalog, $name) ?? $name;
         $installed = $folder === null ? null : $installedMap[$folder];
         if (($installed['status'] ?? null) !== 'active') {
-            $successor = self::successorFor($name, $installedMap, $catalog);
+            $successor = self::successorFor($name, $installedMap, $catalog, $fullCatalog);
             // Preserve the action for an installed original unless its successor is already active.
             if ($successor !== null && $installed !== null && (self::entry($installedMap, $successor)['status'] ?? null) !== 'active') {
                 $successor = null;
@@ -169,14 +173,15 @@ class DependencyResolver extends Base
      */
     public function resolveForward(array $deps, string $kind, array $installedMap, array $catalog, ?string $sourceId = null): array
     {
-        $catalog = self::catalogFor($catalog, $sourceId);
+        $scopedCatalog = self::catalogFor($catalog, $sourceId);
+        $fullCatalog = $sourceId === null ? null : $catalog;
         $resolved  = [];
         $satisfied = true;
         foreach ($deps as $dep) {
             if (! is_array($dep) || empty($dep['plugin'])) {
                 continue; // defensive: ignore malformed entries
             }
-            $c = self::classify($dep, $installedMap, $catalog);
+            $c = self::classify($dep, $installedMap, $scopedCatalog, $fullCatalog);
             $c['kind'] = $kind;
             if ($c['status'] !== 'satisfied') {
                 $satisfied = false;
@@ -245,7 +250,7 @@ class DependencyResolver extends Base
             }
             $seen[$visit] = true;
 
-            $c = self::classify($dep, $installedMap, $catalog);
+            $c = self::classify($dep, $installedMap, $catalog, $sourceId === null ? null : $fullCatalog);
             if ($c['status'] === 'satisfied') {
                 continue;
             }
