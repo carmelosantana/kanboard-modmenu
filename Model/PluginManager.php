@@ -406,17 +406,16 @@ class PluginManager extends Base
         $keyFile = $this->journalKeyFile();
         $stateDir = OperationJournal::stateDir($keyFile);
         $dir = OperationJournal::journalDir($keyFile);
+        $legacyDir = PrivateState::defaultDir($this->container).'/journal';
         $damaged = static fn () => new JournalDamaged();
         $lockFailed = static fn () => new ModMenuException(t('ModMenu could not lock its operation journal for recovery.'));
         try {
-            if (SecureFile::inspect($stateDir, true, $damaged) === null
-                || SecureFile::inspect($dir, true, $damaged) === null) {
+            $hasJournalDir = SecureFile::inspect($stateDir, true, $damaged) !== null
+                && SecureFile::inspect($dir, true, $damaged) !== null;
+            if (! $hasJournalDir && ! LegacyJournal::hasPending($legacyDir, $keyFile)) {
                 return [];
             }
-            $pending = OperationJournal::pending($dir);
-            if ($pending !== []) {
-                $this->assertRecoveryDisabledDirectory();
-            }
+            SecureFile::ensureDir($stateDir, $damaged, $lockFailed);
             $lock = SecureFile::openLockFile($stateDir . '/recover.lock', $damaged, $lockFailed);
             try {
                 if (! @flock($lock, LOCK_EX | LOCK_NB, $wouldBlock)) {
@@ -427,6 +426,10 @@ class PluginManager extends Base
                     throw $lockFailed();
                 }
 
+                $messages = LegacyJournal::importAll($legacyDir, $keyFile, $dir);
+                if ($messages !== []) {
+                    self::blockRecovery($recovery, 'failed', []);
+                }
                 $pending = OperationJournal::pending($dir);
                 foreach ($pending as $id) {
                     $this->assertRecoveryDisabledDirectory();
@@ -602,7 +605,7 @@ class PluginManager extends Base
     {
         $cutoff = time() - 3600;
         foreach (@scandir($dir) ?: [] as $file) {
-            if (preg_match('/\A[0-9a-f]{16}\.php\.tmp\z/', $file) !== 1) {
+            if (preg_match('/\A[0-9a-f]{16}(?:\.[0-9a-f]{16})?\.php\.tmp\z/', $file) !== 1) {
                 continue;
             }
             $path = $dir . '/' . $file;

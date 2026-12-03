@@ -5,9 +5,12 @@ namespace Kanboard\Plugin\ModMenu\Model;
 use FilesystemIterator;
 use Kanboard\Plugin\ModMenu\Exception\JournalDamaged;
 use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
+use Kanboard\Plugin\ModMenu\Test\Fixtures\OperationJournal as OperationJournalV3;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Throwable;
+
+require_once __DIR__.'/fixtures/OperationJournalV3.php';
 
 function link(string $target, string $link): bool
 {
@@ -133,6 +136,34 @@ class OperationJournalTest extends TestCase
         $journal->close();
 
         $this->assertFileDoesNotExist($this->dir.'/'.$id.'.php');
+        $this->expectException(JournalDamaged::class);
+        OperationJournal::load($this->dir, $id, $this->keyFile);
+    }
+
+    public function testV3DocumentAtV4PathIsDamaged(): void
+    {
+        $legacy = OperationJournalV3::begin($this->root, self::LOCKS, $this->keyFile);
+        $legacy->record(self::REMOVE);
+        [$id] = OperationJournalV3::pending($this->root);
+        mkdir($this->dir, 0700, true);
+        file_put_contents($this->dir.'/'.$id.'.php', self::GUARD.file_get_contents($this->root.'/'.$id.'.json'));
+        chmod($this->dir.'/'.$id.'.php', 0600);
+
+        $this->expectException(JournalDamaged::class);
+        OperationJournal::load($this->dir, $id, $this->keyFile);
+    }
+
+    public function testSignatureCoversLegacyFlag(): void
+    {
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        $journal->record(self::REMOVE);
+        [$id] = OperationJournal::pending($this->dir);
+        $file = $this->dir.'/'.$id.'.php';
+        $document = json_decode(substr(file_get_contents($file), strlen(self::GUARD)), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertFalse($document['legacy']);
+        $document['legacy'] = true;
+        file_put_contents($file, self::GUARD.json_encode($document, JSON_THROW_ON_ERROR));
+
         $this->expectException(JournalDamaged::class);
         OperationJournal::load($this->dir, $id, $this->keyFile);
     }
@@ -620,7 +651,7 @@ class OperationJournalTest extends TestCase
         array $overrides = [],
         string $key = self::FIXTURE_KEY
     ): string {
-        $fields = ['v' => 4, 'id' => $id, 'locks' => self::LOCKS, 'steps' => $steps];
+        $fields = ['v' => 4, 'id' => $id, 'legacy' => false, 'locks' => self::LOCKS, 'steps' => $steps];
         $document = $overrides + $fields;
         $canonical = array_replace($fields, array_intersect_key($document, $fields));
         if (is_array($canonical['steps'])) {

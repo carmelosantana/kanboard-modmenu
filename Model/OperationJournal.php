@@ -26,7 +26,8 @@ final class OperationJournal
         private readonly string $id,
         private readonly string $key,
         public readonly array $locks,
-        private array $steps = []
+        private array $steps = [],
+        public readonly bool $legacy = false
     ) {
     }
 
@@ -72,6 +73,46 @@ final class OperationJournal
         self::syncDirectory(dirname($keyFile));
 
         return $journal;
+    }
+
+    /** Publish an authenticated 1.10 snapshot before its open marker is retired. */
+    public static function adopt(string $dir, string $id, array $locks, array $steps, string $keyFile): void
+    {
+        if (! self::isId($id) || ! self::validLocks($locks)) {
+            throw new JournalDamaged();
+        }
+        $steps = self::decodeSteps($steps, importing: true);
+        $key = self::readKey($keyFile) ?? throw new JournalDamaged();
+        $journal = new self($dir, $id, $key, $locks, $steps, legacy: true);
+        $journal->ensureDir();
+
+        $path = $journal->path();
+        if (SecureFile::inspect($path, false, self::damaged(...)) === null) {
+            $temp = $dir.'/'.$id.'.'.bin2hex(random_bytes(8)).'.php.tmp';
+            $journal->writeTemp($temp, $steps);
+            // Publish the complete snapshot without overwriting a prior import.
+            $linked = function_exists('link') && @link($temp, $path);
+            @unlink($temp);
+            if (! $linked && SecureFile::inspect($path, false, self::damaged(...)) === null) {
+                throw self::writeFailed();
+            }
+        }
+        self::load($dir, $id, $keyFile);
+        if (! self::syncDirectory($dir) || ! self::syncDirectory(dirname($dir))
+            || ! self::syncDirectory(dirname($keyFile))) {
+            throw self::writeFailed();
+        }
+    }
+
+    /** @internal Validate and authenticate the steps of a canonical 1.10 document. */
+    public static function authenticateLegacySteps(array $document, string $mac, string $keyFile): array
+    {
+        if (! self::validLocks($document['locks'])) {
+            throw new JournalDamaged();
+        }
+        $document['steps'] = self::decodeSteps($document['steps']);
+        self::authenticatedKey($document, $mac, $keyFile);
+        return $document['steps'];
     }
 
     public function record(array $step): void
@@ -177,28 +218,46 @@ final class OperationJournal
         }
 
         if (! is_object($document)
-            || ! self::hasKeys((array) $document, ['id', 'locks', 'mac', 'steps', 'v'])
+            || ! self::hasKeys((array) $document, ['id', 'legacy', 'locks', 'mac', 'steps', 'v'])
             || $document->v !== self::VERSION || $document->id !== $id
-            || ! self::validLocks($document->locks) || ! is_array($document->steps)
+            || ! is_bool($document->legacy) || ! self::validLocks($document->locks)
             || ! is_string($document->mac)) {
             throw new JournalDamaged();
         }
 
+        $steps = self::decodeSteps($document->steps);
+        $key = self::authenticatedKey(
+            self::document($id, $document->locks, $steps, $document->legacy),
+            $document->mac,
+            $keyFile
+        );
+
+        return new self($dir, $id, $key, $document->locks, $steps, $document->legacy);
+    }
+
+    private static function decodeSteps(mixed $records, bool $importing = false): array
+    {
+        if (! is_array($records) || ! array_is_list($records)) {
+            throw new JournalDamaged();
+        }
         $steps = [];
-        $last = array_key_last($document->steps);
-        foreach ($document->steps as $i => $step) {
-            if (! is_object($step) || ! self::validStep((array) $step, $i === $last)) {
+        $last = array_key_last($records);
+        foreach ($records as $i => $step) {
+            if (! ($importing ? is_array($step) : is_object($step)) || ! self::validStep((array) $step, $i === $last)) {
                 throw new JournalDamaged();
             }
             $steps[] = (array) $step;
         }
+        return $steps;
+    }
 
+    private static function authenticatedKey(array $document, string $mac, string $keyFile): string
+    {
         $key = self::readKey($keyFile);
-        if ($key === null || ! hash_equals(self::mac(self::document($id, $document->locks, $steps), $key), $document->mac)) {
+        if ($key === null || ! hash_equals(self::mac($document, $key), $mac)) {
             throw new JournalDamaged();
         }
-
-        return new self($dir, $id, $key, $document->locks, $steps);
+        return $key;
     }
 
     private function writeStep(int $i, array $step): void
@@ -218,17 +277,25 @@ final class OperationJournal
         $this->ensureDir();
         $path = $this->path();
         $temp = $path.'.tmp';
-        $document = self::document($this->id, $this->locks, $steps);
+        $this->writeTemp($temp, $steps);
+        if (! @rename($temp, $path)) {
+            @unlink($temp);
+            throw self::writeFailed();
+        }
+        self::syncDirectory($this->dir);
+    }
+
+    private function writeTemp(string $temp, array $steps): void
+    {
+        $document = self::document($this->id, $this->locks, $steps, $this->legacy);
         $document['mac'] = self::mac($document, $this->key);
         $contents = self::GUARD.json_encode($document, JSON_THROW_ON_ERROR);
         if (strlen($contents) > self::MAX_JOURNAL_BYTES || ! self::writeExclusive($temp, $contents, self::writeFailed(...))) {
             throw self::writeFailed();
         }
-        if (SecureFile::inspect($temp, false, self::writeFailed(...)) === null || ! @rename($temp, $path)) {
-            @unlink($temp);
+        if (SecureFile::inspect($temp, false, self::writeFailed(...)) === null) {
             throw self::writeFailed();
         }
-        self::syncDirectory($this->dir);
     }
 
     private function ensureDir(): void
@@ -237,9 +304,9 @@ final class OperationJournal
         SecureFile::ensureDir($this->dir, self::damaged(...), self::writeFailed(...));
     }
 
-    private static function document(string $id, array $locks, array $steps): array
+    private static function document(string $id, array $locks, array $steps, bool $legacy): array
     {
-        return ['v' => self::VERSION, 'id' => $id, 'locks' => $locks, 'steps' => $steps];
+        return ['v' => self::VERSION, 'id' => $id, 'legacy' => $legacy, 'locks' => $locks, 'steps' => $steps];
     }
 
     private static function mac(array $document, string $key): string
@@ -376,12 +443,13 @@ final class OperationJournal
         return true;
     }
 
-    private static function syncDirectory(string $dir): void
+    private static function syncDirectory(string $dir): bool
     {
-        if (function_exists('fsync') && ($handle = @fopen($dir, 'rb')) !== false) {
-            @fsync($handle);
-            @fclose($handle);
+        if (! function_exists('fsync') || ($handle = @fopen($dir, 'rb')) === false) {
+            return false;
         }
+        $synced = @fsync($handle);
+        return @fclose($handle) && $synced;
     }
 
     private function path(): string
@@ -433,6 +501,7 @@ final class OperationJournal
                 && self::isId($step['aside'])
                 && (! array_key_exists('new_copy', $step) || ($step['new_copy'] === true && $step['from'] === 'active' && $step['to'] === 'disabled'))
                 && (! $isSelf || $step['to'] === 'active'),
+            // Migrate still writes versions until its finalize path moves to fingerprints.
             'finalize' => self::hasKeys($step, ['name', 'op', 'version'])
                 && ! $isSelf && is_string($step['version']) && preg_match('/\A[0-9A-Za-z.+-]{1,32}\z/', $step['version']) === 1,
             default => false,

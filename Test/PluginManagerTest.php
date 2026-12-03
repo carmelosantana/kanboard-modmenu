@@ -1,12 +1,14 @@
 <?php
 
 require_once 'tests/units/Base.php';
+require_once __DIR__.'/fixtures/OperationJournalV3.php';
 
 use KanboardTests\units\Base;
 use Kanboard\Plugin\ModMenu\Model\ArchiveDownloader;
 use Kanboard\Plugin\ModMenu\Model\OperationJournal;
 use Kanboard\Plugin\ModMenu\Model\PluginArchive;
 use Kanboard\Plugin\ModMenu\Model\PluginManager;
+use Kanboard\Plugin\ModMenu\Test\Fixtures\OperationJournal as OperationJournalV3;
 use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
 
 class MigrationTestPluginManager extends PluginManager
@@ -1040,6 +1042,127 @@ class PluginManagerTest extends Base
         OperationJournal::begin($dir, ['Alpha', 'Beta'], $this->journalKeyFile())
             ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
         return $dir;
+    }
+
+    public function testPendingV3JournalIsImportedAndRecovered(): void
+    {
+        mkdir($this->recoveryJournalDir(), 0700, true);
+        $this->assertLegacyMoveIsRecovered();
+    }
+
+    public function testImportRunsWithoutStateFolder(): void
+    {
+        $this->assertDirectoryDoesNotExist(dirname($this->recoveryJournalDir()));
+        $this->assertLegacyMoveIsRecovered();
+    }
+
+    private function assertLegacyMoveIsRecovered(): void
+    {
+        $legacyDir = $this->legacyJournalDir();
+        $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
+        OperationJournalV3::begin($legacyDir, ['Alpha'], $this->journalKeyFile())
+            ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
+        [$id] = OperationJournalV3::pending($legacyDir);
+
+        $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha.'], $this->manager->recoverInterrupted());
+        $this->assertDirectoryExists($this->active . '/Alpha');
+        $this->assertDirectoryDoesNotExist($this->disabled . '/Alpha');
+        $this->assertLegacyJournalRetired($legacyDir, $id);
+    }
+
+    public function testImportIsIdempotentAfterCrash(): void
+    {
+        $legacyDir = $this->legacyJournalDir();
+        $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
+        $this->seedPlugin($this->disabled, 'Beta', '1.0.0');
+        $original = ['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef'];
+        $legacy = OperationJournalV3::begin($legacyDir, ['Alpha', 'Beta'], $this->journalKeyFile());
+        $legacy->record(['name' => 'Beta'] + $original);
+        [$id] = OperationJournalV3::pending($legacyDir);
+        $path = $legacyDir . '/' . $id . '.json';
+        $older = file_get_contents($path);
+        $legacy->update(0, $original);
+        OperationJournal::adopt($this->recoveryJournalDir(), $id, ['Alpha', 'Beta'], [$original], $this->journalKeyFile());
+        file_put_contents($path, $older);
+
+        $manager = new class ($this->container) extends PluginManager {
+            public array $moves = [];
+
+            protected function renameDir(string $from, string $to): bool
+            {
+                $this->moves[] = [$from, $to];
+                return parent::renameDir($from, $to);
+            }
+        };
+        $manager->setDirectories($this->active, $this->disabled);
+        $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $manager->recoverInterrupted());
+        $this->assertSame([], $manager->recoverInterrupted());
+        $this->assertSame([[$this->disabled . '/Alpha', $this->active . '/Alpha']], $manager->moves);
+        $this->assertDirectoryExists($this->disabled . '/Beta');
+        $this->assertLegacyJournalRetired($legacyDir, $id);
+    }
+
+    public function testImportResumesAfterMarkerWasTombstoned(): void
+    {
+        $legacyDir = $this->legacyJournalDir();
+        $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
+        $step = ['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef'];
+        OperationJournalV3::begin($legacyDir, ['Alpha'], $this->journalKeyFile())->record($step);
+        [$id] = OperationJournalV3::pending($legacyDir);
+        OperationJournal::adopt($this->recoveryJournalDir(), $id, ['Alpha'], [$step], $this->journalKeyFile());
+        file_put_contents($this->active . '/.modmenu-journal-open-' . $id . '.php', "<?php exit; ?>\n" . str_repeat('x', 32));
+
+        $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha.'], $this->manager->recoverInterrupted());
+        $this->assertDirectoryExists($this->active . '/Alpha');
+        $this->assertLegacyJournalRetired($legacyDir, $id);
+    }
+
+    public function testV3MarkerPathDirectoryIsReportedStuck(): void
+    {
+        $legacyDir = $this->legacyJournalDir();
+        OperationJournalV3::begin($legacyDir, ['Alpha'], $this->journalKeyFile());
+        [$id] = OperationJournalV3::pending($legacyDir);
+        $marker = $this->active . '/.modmenu-journal-open-' . $id . '.php';
+        unlink($marker);
+        mkdir($marker, 0700);
+
+        $this->manager->recoverInterrupted($recovery);
+
+        $this->assertSame('failed', $recovery['status']);
+        $this->assertDirectoryExists($marker);
+        $this->assertFileExists($legacyDir . '/' . $id . '.json');
+        $this->assertSame([], OperationJournal::pending($this->recoveryJournalDir()));
+    }
+
+    public function testImportedLegacyFinalizeUsesVersion(): void
+    {
+        $legacyDir = $this->legacyJournalDir();
+        $this->seedPlugin($this->active, 'Alpha', '2.0.0');
+        $this->seedPlugin($this->active, '.modmenu-previous-Alpha', '1.0.0');
+        $legacy = OperationJournalV3::begin($legacyDir, ['Alpha'], $this->journalKeyFile());
+        $legacy->record(['op' => 'finalize', 'name' => 'Alpha', 'version' => '2.0.0']);
+        $legacy->record(['op' => 'commit']);
+        [$id] = OperationJournalV3::pending($legacyDir);
+
+        $this->assertSame(['An interrupted ModMenu change was finished: Alpha.'], $this->manager->recoverInterrupted());
+        $this->assertDirectoryDoesNotExist($this->active . '/.modmenu-previous-Alpha');
+        $this->assertSame('2.0.0', $this->manager->installedMap()['Alpha']['version']);
+        $this->assertLegacyJournalRetired($legacyDir, $id);
+    }
+
+    private function legacyJournalDir(): string
+    {
+        $this->container['modMenuPrivateStateDir'] = $this->root . '/data/modmenu';
+        mkdir($this->container['modMenuPrivateStateDir'], 0700, true);
+        return OperationJournalV3::defaultDir($this->container);
+    }
+
+    private function assertLegacyJournalRetired(string $legacyDir, string $id): void
+    {
+        $this->assertFileDoesNotExist($this->active . '/.modmenu-journal-open-' . $id . '.php');
+        $this->assertFileDoesNotExist($legacyDir . '/' . $id . '.json');
+        $this->assertSame([], glob($legacyDir . '/*'));
+        $this->assertSame([], OperationJournal::pending($this->recoveryJournalDir()));
     }
 
     /** @dataProvider migrationMoveDirections */
