@@ -40,7 +40,7 @@ final class LegacyJournal
                     $outcomes[$id] = ['outcome' => 'damaged', 'detail' => ''];
                 }
             } catch (ModMenuException $e) {
-                // A damaged v4 snapshot at an authenticated legacy ID needs operator attention.
+                // Leave the interrupted operation pending when import or retirement fails.
                 $outcomes[$id] = ['outcome' => 'damaged_stuck', 'detail' => $e instanceof JournalDamaged ? '' : $e->getMessage()];
             }
         }
@@ -92,7 +92,10 @@ final class LegacyJournal
         } catch (JournalDamaged $e) {
             throw $e;
         } catch (ModMenuException $e) {
-            throw new ModMenuException(OperationJournal::damagedStuckMessage($id).' '.$e->getMessage(), previous: $e);
+            throw new ModMenuException(
+                t("ModMenu couldn't import the interrupted 1.10 change %s: %s It stays in ModMenu's data folder and is retried on each visit.", $id, $e->getMessage()),
+                previous: $e
+            );
         }
     }
 

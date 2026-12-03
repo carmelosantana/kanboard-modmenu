@@ -121,9 +121,9 @@ class LegacyJournalTest extends TestCase
 
         $result = LegacyJournal::importAll($this->legacyDir, $this->keyFile, $unwritable);
 
-        $message = "ModMenu couldn't set aside the damaged journal $id. Move .modmenu-state/journal/$id.php out of the plugins folder, then reload.";
+        $message = "ModMenu couldn't import the interrupted 1.10 change $id: ModMenu could not write its operation journal. It stays in ModMenu's data folder and is retried on each visit.";
         $this->assertSame('damaged_stuck', $result[$id]['outcome']);
-        $this->assertSame(htmlspecialchars($message).' ModMenu could not write its operation journal.', $result[$id]['detail']);
+        $this->assertSame(htmlspecialchars($message), $result[$id]['detail']);
         $this->assertFileExists($this->legacyDir.'/'.$id.'.json');
         $this->assertFileExists($this->markerPath($id));
     }

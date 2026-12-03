@@ -1243,7 +1243,8 @@ class PluginManagerTest extends Base
         }
         try {
             $messages = $this->manager->recoverInterrupted($recovery);
-            $expected = htmlspecialchars("ModMenu couldn't use the recovery path $relative. Check that it is owned by the web server user and has private permissions, then reload.");
+            $base = $role === 'legacy' ? 'data' : 'plugins';
+            $expected = htmlspecialchars("ModMenu couldn't use $relative in the $base folder. Check that it is owned by the web server user and has private permissions, then reload.");
             $this->assertSame('blocked', $recovery['status']);
             $this->assertSame([$expected], $messages);
             $this->assertSame([], $recovery['journals']);
@@ -1275,7 +1276,7 @@ class PluginManagerTest extends Base
         $messages = $manager->recoverInterrupted($recovery);
 
         $path = '.modmenu-state/journal';
-        $expected = htmlspecialchars("ModMenu couldn't use the recovery path $path. Check that it is owned by the web server user and has private permissions, then reload.");
+        $expected = htmlspecialchars("ModMenu couldn't use $path in the plugins folder. Check that it is owned by the web server user and has private permissions, then reload.");
         $this->assertSame([$expected], $messages);
         $this->assertSame('blocked', $recovery['status']);
         $this->assertSame([$path => $expected], $recovery['folders']);
@@ -1716,6 +1717,27 @@ class PluginManagerTest extends Base
         yield 'rolled back' => ['rolled_back', 'complete', ['Alpha', 'Beta'], 'An interrupted ModMenu change was rolled back: Alpha, Beta.'];
     }
 
+    public function testUnexpectedRecoveryFailureNamesThePlugins(): void
+    {
+        $dir = $this->journalInterruptedMove();
+        [$id] = OperationJournal::pending($dir);
+        $manager = new class ($this->container) extends PluginManager {
+            protected function acquirePluginLock(string $name)
+            {
+                throw new RuntimeException('Unexpected filesystem error.');
+            }
+        };
+        $manager->setDirectories($this->active, $this->disabled);
+
+        $messages = $manager->recoverInterrupted($recovery);
+
+        $this->assertSame('blocked', $recovery['status']);
+        $this->assertSame('A filesystem operation failed for Alpha, Beta.', $recovery['journals'][$id]['detail']);
+        $message = "ModMenu couldn't finish rolling back an interrupted change to Alpha, Beta (journal $id): A filesystem operation failed for Alpha, Beta. Fix that, then open ModMenu's Installed page to retry.";
+        $this->assertSame([htmlspecialchars($message)], $messages);
+        $this->assertSame([$id], OperationJournal::pending($dir));
+    }
+
     public function testRecoveryTwiceIsIdempotent(): void
     {
         $dir = $this->journalInterruptedMove();
@@ -2001,7 +2023,7 @@ class PluginManagerTest extends Base
 
     public static function unusableJournalKeyPaths(): iterable
     {
-        yield 'missing directory' => ['absent/key.php', 'ModMenu couldn&#039;t use the recovery path .modmenu-state. Check that it is owned by the web server user and has private permissions, then reload.'];
+        yield 'missing directory' => ['absent/key.php', 'ModMenu couldn&#039;t use .modmenu-state in the plugins folder. Check that it is owned by the web server user and has private permissions, then reload.'];
         yield 'non-PHP override' => ['custom.key', 'ModMenu could not create its journal key in the plugins folder.'];
     }
 
@@ -2130,7 +2152,8 @@ class PluginManagerTest extends Base
         };
         $before = scandir($journalDir);
         $relative = $role === 'journal' ? '.modmenu-state/journal' : basename($path);
-        $message = "ModMenu couldn't use the recovery path $relative. Check that it is owned by the web server user and has private permissions, then reload.";
+        $base = $role === 'disabled' ? 'data' : 'plugins';
+        $message = "ModMenu couldn't use $relative in the $base folder. Check that it is owned by the web server user and has private permissions, then reload.";
         if ($role === 'disabled') {
             [$id] = OperationJournal::pending($dir);
             $message = "ModMenu couldn't finish rolling back an interrupted change to Alpha, Beta (journal $id): $message Fix that, then open ModMenu's Installed page to retry.";
@@ -2248,10 +2271,11 @@ class PluginManagerTest extends Base
         };
 
         $this->assertSame('Harbor', $manager->migrate('ShadcnTheme', $catalog, true));
-        $this->assertSame('The migration finished. ModMenu will retry cleanup on the next visit or change.', $manager->migrationCleanupWarning());
         $this->assertDirectoryExists($this->active . '/Harbor');
         $this->assertDirectoryExists($this->disabled . '/ShadcnTheme');
         [$id] = OperationJournal::pending($dir);
+        $warning = "The migration finished, but ModMenu couldn't remove an old copy (journal $id). Other plugins can still be changed. ModMenu retries the cleanup on each visit.";
+        $this->assertSame(htmlspecialchars($warning), $manager->migrationCleanupWarning());
         $this->assertTrue(OperationJournal::load($dir, $id, $this->journalKeyFile())->isCommitted());
         $previous = $this->active . '/.modmenu-previous-Foundation';
         $this->assertDirectoryExists($previous);
@@ -3268,43 +3292,65 @@ class PluginManagerTest extends Base
         yield 'after publishing an older version' => ['0.9.0', '0.9.0', true];
     }
 
-    public function testFailedInstallContinuesRollbackWhenAnUndoFails(): void
+    /** @dataProvider failedActivationActions */
+    #[\PHPUnit\Framework\Attributes\DataProvider('failedActivationActions')]
+    public function testFailedActivationContinuesRollbackWhenAnUndoFails(string $action, string $message): void
     {
         $dir = $this->recoveryJournalDir();
+        $manager = new MigrationTestPluginManager($this->container);
+        $this->manager = $manager->setDirectories($this->active, $this->disabled);
         [$url, $plan, $alpha] = $this->installWithRequirements();
         $blocked = $this->disabled . '/Beta';
-        $cause = new ModMenuException('Target download failed.');
-        $downloader = $this->createMock(ArchiveDownloader::class);
-        $downloader->method('download')->willReturnCallback(static function (string $download) use ($url, $alpha, $blocked, $cause): string {
-            if ($download !== $url) {
-                return $alpha;
-            }
-
+        $cause = new ModMenuException('Target activation failed.');
+        $fail = static function () use ($blocked, $cause): never {
             touch($blocked);
             throw $cause;
+        };
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $downloader->method('download')->willReturnCallback(static function (string $download) use ($url, $alpha, $fail): string {
+            if ($download === $url) {
+                $fail();
+            }
+            return $alpha;
         });
-        $this->manager->setArchiveDownloader($downloader);
+        $manager->setArchiveDownloader($downloader);
+        if ($action === 'enable') {
+            $this->seedPlugin($this->disabled, 'Target', '1.0.0');
+            $manager->beforeEnable = static function (string $name) use ($fail): void {
+                if ($name === 'Target') {
+                    $fail();
+                }
+            };
+        }
 
         try {
-            $this->manager->resolveAndActivate('Target', 'install', $url, $plan);
-            $this->fail('Expected the target download to fail.');
+            $manager->resolveAndActivate('Target', $action, $url, $plan);
+            $this->fail('Expected activation to fail.');
         } catch (ModMenuException $e) {
+            $pending = OperationJournal::pending($dir);
+            $this->assertCount(1, $pending);
+            [$id] = $pending;
             $this->assertSame(
-                "Couldn't install Target, and turning its requirements off again failed. ModMenu will try again on the next change: "
-                . 'Target download failed. Could not restore &quot;Beta&quot;: modmenu_disabled/Beta is in the way. Move it out of the way, then retry.',
+                $message . ' Target activation failed. Could not restore &quot;Beta&quot;: modmenu_disabled/Beta is in the way. Move it out of the way, then retry.'
+                . " Open ModMenu's Installed page to retry the repair (journal $id).",
                 $e->getMessage()
             );
             $this->assertSame($cause, $e->getPrevious());
         }
 
-        $this->assertCount(1, OperationJournal::pending($dir));
         $this->assertFileExists($this->disabled . '/Alpha/Plugin.php');
         $this->assertDirectoryExists($this->active . '/Beta');
 
         unlink($blocked);
-        $this->assertSame(['An interrupted ModMenu change was rolled back: Target, Alpha, Beta.'], $this->manager->recoverInterrupted());
+        $this->assertSame(['An interrupted ModMenu change was rolled back: Target, Alpha, Beta.'], $manager->recoverInterrupted());
         $this->assertFileExists($this->disabled . '/Beta/Plugin.php');
         $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public static function failedActivationActions(): iterable
+    {
+        yield 'install' => ['install', "Couldn't install Target, and turning its requirements off again failed."];
+        yield 'enable' => ['enable', "Couldn't enable Target, and rolling back the change failed."];
     }
 
     public function testFailedConflictInstallReenablesConflictsAndDisablesRequirements(): void
@@ -3521,7 +3567,7 @@ class PluginManagerTest extends Base
             $this->manager->disable('Alpha');
             $this->fail('Expected the unsafe lock path to be refused.');
         } catch (ModMenuException $e) {
-            $message = "ModMenu couldn't use the recovery path $path. Check that it is owned by the web server user and has private permissions, then reload.";
+            $message = "ModMenu couldn't use $path in the plugins folder. Check that it is owned by the web server user and has private permissions, then reload.";
             $this->assertSame(htmlspecialchars($message), $e->getMessage());
         }
         $this->assertSame($before, $this->manager->installedMap());
@@ -3936,8 +3982,10 @@ class PluginManagerTest extends Base
         foreach ($ids as $index => $id) {
             $this->assertSame('rollback_blocked', $recovery['journals'][$id]['outcome']);
             $plugins = implode(', ', $recovery['journals'][$id]['plugins']);
-            $other = $ids[1 - $index];
-            $message = "ModMenu couldn't finish rolling back an interrupted change to $plugins (journal $id): These plugins also have pending journals $other. Fix that, then open ModMenu's Installed page to retry.";
+            [$first, $second] = $ids;
+            $detail = "Journals $first, $second touch the same plugins, so ModMenu won't guess their order. Check those plugins, then move one of these files out of the plugins folder (keep a copy) so ModMenu can roll back the other: .modmenu-state/journal/$first.php, .modmenu-state/journal/$second.php";
+            $this->assertSame(htmlspecialchars($detail), $recovery['journals'][$id]['detail']);
+            $message = "ModMenu couldn't finish rolling back an interrupted change to $plugins (journal $id): $detail Fix that, then open ModMenu's Installed page to retry.";
             $this->assertSame(htmlspecialchars($message), $messages[$index]);
         }
         $this->assertSame($ids, OperationJournal::pending($dir));

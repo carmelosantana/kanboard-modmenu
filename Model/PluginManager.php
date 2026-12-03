@@ -48,7 +48,7 @@ class PluginManager extends Base
 
     private ?MutationGuard $guard = null;
 
-    private bool $migrationCleanupPending = false;
+    private ?string $migrationCleanupJournalId = null;
 
     /** @var array<string, resource> Plugin locks held by withPluginLocks, keyed by PluginName::key(). */
     private array $heldLocks = [];
@@ -287,7 +287,7 @@ class PluginManager extends Base
      */
     public function migrate(string $old, array $catalog, bool $dependenciesConfirmed = false, ?string $confirmedDigest = null, ?MutationGuard $guard = null): string
     {
-        $this->migrationCleanupPending = false;
+        $this->migrationCleanupJournalId = null;
         $this->setCatalog($catalog, $guard ?? $this->guard);
         $this->guard()->assertCanStart();
         $this->guardName($old);
@@ -378,7 +378,11 @@ class PluginManager extends Base
             $message = $rolledBack
                 ? e("Couldn't migrate %s to %s, so nothing changed.", htmlspecialchars($old), htmlspecialchars($successor))
                 : e("Couldn't fully roll back the migration from %s to %s.", htmlspecialchars($old), htmlspecialchars($successor));
-            throw new ModMenuException($message . ' ' . implode(' ', $errors), 0, $e);
+            $message .= ' ' . implode(' ', $errors);
+            if (! $rolledBack) {
+                $message .= ' ' . self::retryRepairMessage($journal->id);
+            }
+            throw new ModMenuException($message, 0, $e);
         }
 
         // The commit marker is durable. Cleanup failures leave the journal for finalization.
@@ -387,14 +391,14 @@ class PluginManager extends Base
             $this->finalizeCommitted($journal);
             $this->closeJournal($journal);
         } catch (\Throwable) {
-            $this->migrationCleanupPending = true;
+            $this->migrationCleanupJournalId = $journal->id;
         }
     }
 
     public function migrationCleanupWarning(): string
     {
-        return $this->migrationCleanupPending
-            ? t('The migration finished. ModMenu will retry cleanup on the next visit or change.')
+        return $this->migrationCleanupJournalId !== null
+            ? t("The migration finished, but ModMenu couldn't remove an old copy (journal %s). Other plugins can still be changed. ModMenu retries the cleanup on each visit.", $this->migrationCleanupJournalId)
             : '';
     }
 
@@ -470,14 +474,14 @@ class PluginManager extends Base
                 fclose($lock);
             }
         } catch (ModMenuException) {
-            self::recordRecoveryFolderFailure($recovery, $path);
+            self::recordRecoveryFolderFailure($recovery, $path, $path === $legacyPath ? 'data' : 'plugins');
         }
         return self::recoveryMessages($recovery);
     }
 
-    private static function recordRecoveryFolderFailure(array &$recovery, string $path): void
+    private static function recordRecoveryFolderFailure(array &$recovery, string $path, string $base = 'plugins'): void
     {
-        $recovery['folders'][$path] = self::recoveryPathMessage($path);
+        $recovery['folders'][$path] = self::recoveryPathMessage($path, $base);
         $recovery['status'] = 'blocked';
     }
 
@@ -509,9 +513,14 @@ class PluginManager extends Base
         }
     }
 
-    private static function recoveryPathMessage(string $path): string
+    private static function recoveryPathMessage(string $path, string $base): string
     {
-        return t("ModMenu couldn't use the recovery path %s. Check that it is owned by the web server user and has private permissions, then reload.", $path);
+        return t("ModMenu couldn't use %s in the %s folder. Check that it is owned by the web server user and has private permissions, then reload.", $path, $base);
+    }
+
+    private static function retryRepairMessage(string $id): string
+    {
+        return e("Open ModMenu's Installed page to retry the repair (journal %s).", $id);
     }
 
     private function journalRecoveryPlugins(string $dir, string $id): array
@@ -532,7 +541,7 @@ class PluginManager extends Base
         // A pending move may have crashed before creating the disabled directory.
         if ($stat !== false && (($stat['mode'] & 0170000) !== 0040000
             || (function_exists('posix_geteuid') && $stat['uid'] !== posix_geteuid()))) {
-            throw new ModMenuException(self::recoveryPathMessage(basename($dir)));
+            throw new ModMenuException(self::recoveryPathMessage(basename($dir), 'data'));
         }
     }
 
@@ -580,7 +589,14 @@ class PluginManager extends Base
                     }
                     $overlaps = array_filter($pending, static fn (array $otherKeys): bool => array_intersect($keys, $otherKeys) !== []);
                     if ($overlaps !== []) {
-                        $detail = t('These plugins also have pending journals %s.', implode(', ', array_keys($overlaps)));
+                        $ids = [$id, ...array_keys($overlaps)];
+                        sort($ids, SORT_STRING);
+                        $paths = array_map(static fn (string $id): string => OperationJournal::STATE_DIR . '/journal/' . $id . '.php', $ids);
+                        $detail = t(
+                            "Journals %s touch the same plugins, so ModMenu won't guess their order. Check those plugins, then move one of these files out of the plugins folder (keep a copy) so ModMenu can roll back the other: %s",
+                            implode(', ', $ids),
+                            implode(', ', $paths)
+                        );
                         self::recordRecoveryOutcome($recovery, $id, 'rollback_blocked', $plugins, $detail);
                         return;
                     }
@@ -613,7 +629,7 @@ class PluginManager extends Base
             if ($e instanceof ModMenuException && $e->getCode() === self::PLUGIN_LOCK_BUSY) {
                 self::recordRecoveryOutcome($recovery, $id, 'busy', $plugins);
             } else {
-                $detail = $e instanceof ModMenuException ? $e->getMessage() : t('A filesystem operation failed.');
+                $detail = $e instanceof ModMenuException ? $e->getMessage() : t('A filesystem operation failed for %s.', implode(', ', $plugins));
                 self::recordRecoveryOutcome($recovery, $id, $committed ? 'cleanup_pending' : 'rollback_blocked', $plugins, $detail);
             }
         } finally {
@@ -1426,8 +1442,8 @@ class PluginManager extends Base
         }
         $keyFile = $this->journalKeyFile();
         $lockDir = OperationJournal::lockDir($keyFile);
-        $statePathFailed = static fn () => new ModMenuException(self::recoveryPathMessage(OperationJournal::STATE_DIR));
-        $lockPathFailed = static fn () => new ModMenuException(self::recoveryPathMessage(OperationJournal::STATE_DIR . '/locks'));
+        $statePathFailed = static fn () => new ModMenuException(self::recoveryPathMessage(OperationJournal::STATE_DIR, 'plugins'));
+        $lockPathFailed = static fn () => new ModMenuException(self::recoveryPathMessage(OperationJournal::STATE_DIR . '/locks', 'plugins'));
         SecureFile::ensureDir(dirname($lockDir), $statePathFailed, $statePathFailed);
         SecureFile::ensureDir($lockDir, $lockPathFailed, $lockPathFailed);
         $lock = SecureFile::openLockFile($lockDir . '/' . hash('sha256', $key) . '.lock', $lockPathFailed, $lockPathFailed);
@@ -2171,11 +2187,10 @@ class PluginManager extends Base
             }
 
             if (count($errors) > 1) {
-                $details = implode(' ', $errors);
                 $message = $action === 'install'
-                    ? e("Couldn't install %s, and turning its requirements off again failed. ModMenu will try again on the next change: %s", htmlspecialchars($name), $details)
-                    : e("Couldn't enable %s, and rolling back the change failed. ModMenu will try again on the next change: %s", htmlspecialchars($name), $details);
-                throw new ModMenuException($message, 0, $cause);
+                    ? e("Couldn't install %s, and turning its requirements off again failed.", htmlspecialchars($name))
+                    : e("Couldn't enable %s, and rolling back the change failed.", htmlspecialchars($name));
+                throw new ModMenuException($message . ' ' . implode(' ', $errors) . ' ' . self::retryRepairMessage($journal->id), 0, $cause);
             }
 
             try {

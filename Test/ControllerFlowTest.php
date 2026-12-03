@@ -455,7 +455,7 @@ class ControllerFlowTest extends Base
 
     public function testRunMigrateFlashesTheCleanupWarningWithSuccess(): void
     {
-        $warning = 'The migration finished. ModMenu will retry cleanup on the next visit or change.';
+        $warning = "The migration finished, but ModMenu couldn&#039;t remove an old copy (journal 0123456789abcdef). Other plugins can still be changed. ModMenu retries the cleanup on each visit.";
         $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
             ->onlyMethods(['migrationCleanupWarning'])->getMock();
         $manager->expects($this->once())->method('migrationCleanupWarning')->willReturn($warning);
@@ -715,12 +715,15 @@ class ControllerFlowTest extends Base
         $this->post(['name' => 'ShadcnTheme', 'action' => 'migrate', 'plan_digest' => $digest]);
         $this->controller($manager, $catalog)->resolve();
 
-        $this->assertStringStartsWith("Couldn't fully roll back the migration from ShadcnTheme to Harbor.", $this->flashes['failure']);
-        $this->assertStringContainsString('enable Harbor', $this->flashes['failure']);
-        $this->assertStringContainsString(t('Could not remove "%s". Its folder may be a bind mount or read-only.', 'Foundation'), $this->flashes['failure']);
         $this->assertTrue($manager->removalAttempted);
         $pending = OperationJournal::pending($this->recoveryJournalDir());
         $this->assertCount(1, $pending);
+        [$id] = $pending;
+        $this->assertSame(
+            "Couldn't fully roll back the migration from ShadcnTheme to Harbor. enable Harbor Could not remove &quot;Foundation&quot;. Its folder may be a bind mount or read-only."
+            . " Open ModMenu's Installed page to retry the repair (journal $id).",
+            $this->flashes['failure']
+        );
         $this->assertEqualsCanonicalizing(
             [...$activeBefore, OperationJournal::KEY_FILE, OperationJournal::STATE_DIR],
             scandir($root . '/active')
