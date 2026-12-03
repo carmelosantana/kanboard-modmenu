@@ -153,15 +153,15 @@ class InstalledTemplateTest extends Base
 
     // ── Toolbar, bulk update and flat rows ─────────────────────────────────
 
-    private function listing(): string
+    private function listing(string $alphaVersion = '1.0.0'): string
     {
         return $this->container['template']->render('ModMenu:settings/installed', [
             'tab' => 'installed', 'is_configured' => true, 'not_configured_reason' => '', 'self_name' => 'ModMenu',
             'self_update_pending' => false, 'plugin_installer_enabled' => true,
             'plugins' => [
-                ['name' => 'Alpha', 'title' => 'Alpha', 'version' => '1.0.0', 'author' => 'Ann', 'description' => 'First', 'status' => 'active', 'unmet_deps' => [], 'active_conflicts' => []],
                 ['name' => 'Beta', 'title' => 'Beta', 'version' => '1.0.0', 'author' => '', 'description' => '', 'status' => 'disabled', 'unmet_deps' => [], 'active_conflicts' => ['Alpha']],
                 ['name' => 'ModMenu', 'title' => 'ModMenu', 'version' => '1.9.0', 'author' => '', 'description' => '', 'status' => 'active', 'unmet_deps' => [], 'active_conflicts' => []],
+                ['name' => 'Alpha', 'title' => 'Alpha', 'version' => $alphaVersion, 'author' => 'Ann', 'description' => 'First', 'status' => 'active', 'unmet_deps' => [], 'active_conflicts' => []],
             ],
         ]);
     }
@@ -169,9 +169,20 @@ class InstalledTemplateTest extends Base
     public function testRowsCarryFilterAttributesAndTheCatalogUrl()
     {
         $html = $this->listing();
-        $this->assertMatchesRegularExpression('#<div class="modmenu-cards" data-slot="record-list" data-catalog="[^"]*installedCatalog[^"]*">#', $html);
+        $this->assertMatchesRegularExpression('#<div class="modmenu-cards" data-slot="record-list" data-catalog="[^"]*installedCatalog[^"]*"[^>]*>#', $html);
         $this->assertStringContainsString('<div class="modmenu-card" data-part="record" data-title="Alpha" data-name="Alpha" data-search="alpha alpha first ann" data-category="" data-author="Ann" data-added="" data-updated="" data-status="installed" data-state="enabled" data-conflict="0" data-source="">', $html);
         $this->assertStringContainsString('data-name="Beta" data-search="beta beta" data-category="" data-author="" data-added="" data-updated="" data-status="disabled" data-state="disabled" data-conflict="1" data-source=""', $html);
+    }
+
+    public function testInstalledListFingerprintUsesSortedPluginNamesVersionsAndStatuses(): void
+    {
+        foreach (['1.0.0', '1.1.0'] as $version) {
+            $hash = hash('sha256', "Alpha@$version@active\nBeta@1.0.0@disabled\nModMenu@1.9.0@active");
+            $this->assertMatchesRegularExpression(
+                '#<div class="modmenu-cards" data-slot="record-list"[^>]* data-fingerprint="' . $hash . '"#',
+                $this->listing($version)
+            );
+        }
     }
 
     public function testOnlyActivePluginsOtherThanModMenuGetAHiddenCheckboxAndBadge()

@@ -189,6 +189,28 @@
 
     // ── Installed: catalog facts arrive after the page loads ───────────────
 
+    var CATALOG_CACHE_KEY = 'modmenu:installedCatalog';
+    var CATALOG_CACHE_TTL = 600000;
+
+    function cachedCatalog(storage, fingerprint, now) {
+        if (!storage) { return null; }
+        try {
+            var entry = JSON.parse(storage.getItem(CATALOG_CACHE_KEY));
+            if (!entry || entry.fingerprint !== fingerprint || !Number.isFinite(entry.at)) { return null; }
+            var age = now - entry.at;
+            return age >= 0 && age < CATALOG_CACHE_TTL ? entry.data || null : null;
+        } catch (err) {
+            return null;
+        }
+    }
+
+    function storeCatalog(storage, fingerprint, at, data) {
+        if (!storage) { return; }
+        try {
+            storage.setItem(CATALOG_CACHE_KEY, JSON.stringify({ fingerprint: fingerprint, at: at, data: data }));
+        } catch (err) { /* storage can be unavailable or full */ }
+    }
+
     /** Apply {plugins: {Name: {update, updated, source}}} to the Installed rows; returns the source labels seen. */
     function applyCatalog(list, data) {
         var plugins = data && typeof data.plugins === 'object' && data.plugins ? data.plugins : {};
@@ -219,9 +241,26 @@
 
     function loadCatalog() {
         var list = document.querySelector('.modmenu-cards[data-catalog]');
-        if (!list || typeof fetch !== 'function') { return; }
-        fetch(list.dataset.catalog, { credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json' } })
-            .then(function (r) { return r.ok ? r.json() : null; })
+        if (!list) { return; }
+        var fingerprint = list.dataset.fingerprint;
+        var storage = null;
+        if (fingerprint) {
+            try { storage = window.sessionStorage; } catch (err) { /* access can be blocked */ }
+        }
+        var cached = cachedCatalog(storage, fingerprint, Date.now());
+        var catalog;
+        if (cached) {
+            catalog = Promise.resolve(cached);
+        } else {
+            if (typeof fetch !== 'function') { return; }
+            catalog = fetch(list.dataset.catalog, { credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json' } })
+                .then(function (r) { return r.ok ? r.json() : null; })
+                .then(function (data) {
+                    if (data) { storeCatalog(storage, fingerprint, Date.now(), data); }
+                    return data;
+                });
+        }
+        catalog
             .then(function (data) {
                 if (!data) { return; }
                 var seen = applyCatalog(list, data);
@@ -377,6 +416,8 @@
     api.comparator = comparator;
     api.pickShot = pickShot;
     api.applyCatalog = applyCatalog;
+    api.cachedCatalog = cachedCatalog;
+    api.storeCatalog = storeCatalog;
 
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', init);

@@ -35,8 +35,13 @@
                     'sorts' => ['name' => t('Name'), 'updated' => t('Last updated'), 'status' => t('Status')],
                     'directions' => ['name' => 'asc', 'updated' => 'desc', 'status' => 'asc'],
                 ]) ?>
-                <?php $statusByName = array_column($plugins, 'status', 'name'); ?>
-                <div class="modmenu-cards" data-slot="record-list" data-catalog="<?= $this->url->href('ModMenuController', 'installedCatalog', ['plugin' => 'ModMenu']) ?>">
+                <?php
+                    $statusByName = array_column($plugins, 'status', 'name');
+                    $fingerprintRows = array_map(static fn ($p) => $p['name'] . '@' . $p['version'] . '@' . $p['status'], $plugins);
+                    sort($fingerprintRows, SORT_STRING);
+                    $fingerprint = hash('sha256', implode("\n", $fingerprintRows));
+                ?>
+                <div class="modmenu-cards" data-slot="record-list" data-catalog="<?= $this->url->href('ModMenuController', 'installedCatalog', ['plugin' => 'ModMenu']) ?>" data-fingerprint="<?= $this->text->e($fingerprint) ?>">
                     <?php foreach ($plugins as $p): ?>
                         <?php
                             $rowTitle = (string) ($p['title'] ?? $p['name']);

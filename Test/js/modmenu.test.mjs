@@ -5,16 +5,17 @@ import { readFileSync } from 'node:fs';
 const src = readFileSync(new URL('../../Assets/js/modmenu.js', import.meta.url), 'utf8');
 const fixture = JSON.parse(readFileSync(new URL('../fixtures/sort-parity.json', import.meta.url), 'utf8'));
 
-function load() {
+function load({ list = null, getStorage = () => null, fetchCatalog } = {}) {
   const document = {
     readyState: 'complete',
-    querySelector: () => null,
+    querySelector: (selector) => selector === '.modmenu-cards[data-catalog]' ? list : null,
     querySelectorAll: () => [],
     getElementById: () => null,
     addEventListener() {},
   };
   const exports = {};
-  new Function('document', 'exports', src)(document, exports);
+  const window = { get sessionStorage() { return getStorage(); } };
+  new Function('document', 'exports', 'window', 'fetch', src)(document, exports, window, fetchCatalog);
   return exports;
 }
 
@@ -124,4 +125,69 @@ test('applyCatalog marks updates, dates and sources on Installed rows', () => {
   assert.equal(self.dataset.status, 'installed', 'no checkbox, no update mark');
   assert.deepEqual(seen, { sources: ['acme/dir', 'b.example.com'], updates: 1 });
   assert.deepEqual(mm.applyCatalog(list, null), { sources: [], updates: 0 });
+});
+
+const catalogKey = 'modmenu:installedCatalog';
+const catalog = { plugins: { Alpha: { update: '1.1.0', updated: '2026-11-30', source: 'acme/dir' } } };
+
+function memoryStorage() {
+  const entries = new Map();
+  return {
+    getItem: (key) => entries.get(key) ?? null,
+    setItem: (key, value) => entries.set(key, value),
+  };
+}
+
+test('cachedCatalog only returns matching entries younger than ten minutes', () => {
+  const storage = memoryStorage();
+  const at = 1000;
+  assert.equal(mm.cachedCatalog(storage, 'installed', at), null);
+  storage.setItem(catalogKey, JSON.stringify({ fingerprint: 'installed', at, data: catalog }));
+  assert.deepEqual(mm.cachedCatalog(storage, 'installed', at), catalog);
+  assert.deepEqual(mm.cachedCatalog(storage, 'installed', at + 599_999), catalog);
+  assert.equal(mm.cachedCatalog(storage, 'installed', at + 600_000), null);
+  assert.equal(mm.cachedCatalog(storage, 'installed', at + 600_001), null);
+  assert.equal(mm.cachedCatalog(storage, 'changed', at), null);
+  storage.setItem(catalogKey, '{');
+  assert.equal(mm.cachedCatalog(storage, 'installed', at), null);
+});
+
+test('storeCatalog writes the fingerprint, timestamp and catalog to session storage', () => {
+  const storage = memoryStorage();
+  mm.storeCatalog(storage, 'installed', 1000, catalog);
+  assert.deepEqual(JSON.parse(storage.getItem(catalogKey)), { fingerprint: 'installed', at: 1000, data: catalog });
+});
+
+test('catalog helpers treat storage errors as an empty cache', () => {
+  const blocked = () => { throw new Error('Storage unavailable'); };
+  const storage = { getItem: blocked, setItem: blocked };
+  assert.equal(mm.cachedCatalog(storage, 'installed', 1000), null);
+  assert.doesNotThrow(() => mm.storeCatalog(storage, 'installed', 1000, catalog));
+});
+
+test('Installed revisits apply cached data and fetch again after a fingerprint change', async () => {
+  const storage = memoryStorage();
+  const requests = [];
+  const fetchCatalog = async (url) => {
+    requests.push(url);
+    return { ok: true, json: async () => catalog };
+  };
+  async function visit(fingerprint, getStorage = () => storage) {
+    const alpha = {
+      dataset: { name: 'Alpha' },
+      classList: { contains: (name) => name === 'modmenu-card' },
+      querySelector: () => null,
+    };
+    const list = { dataset: { catalog: '/installed-catalog', fingerprint }, children: [alpha] };
+    load({ list, getStorage, fetchCatalog });
+    await new Promise(setImmediate);
+    assert.equal(alpha.dataset.source, 'acme/dir');
+  }
+
+  await visit('installed');
+  await visit('installed');
+  assert.deepEqual(requests, ['/installed-catalog']);
+  await visit('changed');
+  await visit('changed', () => { throw new Error('Storage unavailable'); });
+  assert.deepEqual(requests, ['/installed-catalog', '/installed-catalog', '/installed-catalog']);
 });
