@@ -694,6 +694,7 @@ class ControllerFlowTest extends Base
         };
         $this->migrationFixture('Harbor', ['requires' => [['plugin' => 'Foundation']]], $manager);
         $root = $this->migrationFixtureRoot;
+        $this->container['modMenuPrivateStateDir'] = $root . '/state';
         $zipPath = $root . '/foundation.zip';
         $zip = new ZipArchive();
         $zip->open($zipPath, ZipArchive::CREATE);
@@ -713,7 +714,7 @@ class ControllerFlowTest extends Base
         $this->assertStringContainsString('enable Harbor', $this->flashes['failure']);
         $this->assertStringContainsString(t('Could not remove "%s". Its folder may be a bind mount or read-only.', 'Foundation'), $this->flashes['failure']);
         $this->assertTrue($manager->removalAttempted);
-        $this->assertSame($activeBefore, scandir($root . '/active'));
+        $this->assertSame($activeBefore, array_values(array_diff(scandir($root . '/active'), [OperationJournal::KEY_FILE])));
         $this->assertSame('disabled', $manager->installedMap()['Foundation']['status']);
         $this->assertDirectoryExists($root . '/disabled/Harbor');
     }
@@ -728,7 +729,7 @@ class ControllerFlowTest extends Base
         mkdir($root . '/state', 0700);
         mkdir($root . '/disabled');
         rename($root . '/active/ShadcnTheme', $root . '/disabled/ShadcnTheme');
-        OperationJournal::begin(OperationJournal::defaultDir($this->container), ['ShadcnTheme'])
+        OperationJournal::begin(OperationJournal::defaultDir($this->container), ['ShadcnTheme'], $root . '/active/.modmenu-journal.key')
             ->record(['op' => 'move', 'name' => 'ShadcnTheme', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
         return $manager;
     }

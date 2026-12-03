@@ -418,7 +418,7 @@ class PluginManager extends Base
             try {
                 if (! @flock($lock, LOCK_EX | LOCK_NB, $wouldBlock)) {
                     if ($wouldBlock) {
-                        self::blockRecovery($recovery, 'busy', self::pendingRecoveryPlugins($dir, OperationJournal::pending($dir)));
+                        self::blockRecovery($recovery, 'busy', $this->pendingRecoveryPlugins($dir, OperationJournal::pending($dir)));
                         return [];
                     }
                     throw $lockFailed();
@@ -435,14 +435,14 @@ class PluginManager extends Base
                 $this->removeStaleJournalTemps($dir);
                 $remaining = OperationJournal::pending($dir);
                 if ($remaining !== [] && ($recovery['status'] === 'complete' || array_diff($remaining, $pending) !== [])) {
-                    self::blockRecovery($recovery, 'failed', self::pendingRecoveryPlugins($dir, $remaining));
+                    self::blockRecovery($recovery, 'failed', $this->pendingRecoveryPlugins($dir, $remaining));
                 }
                 return $messages;
             } finally {
                 fclose($lock);
             }
         } catch (ModMenuException $e) {
-            self::blockRecovery($recovery, 'failed', self::pendingRecoveryPlugins($dir, $pending));
+            self::blockRecovery($recovery, 'failed', $this->pendingRecoveryPlugins($dir, $pending));
             $messages[] = $e->getMessage();
             return $messages;
         }
@@ -466,12 +466,12 @@ class PluginManager extends Base
         $recovery['plugins'] = array_values(array_unique(array_merge($recovery['plugins'], $plugins)));
     }
 
-    private static function pendingRecoveryPlugins(string $dir, array $ids): array
+    private function pendingRecoveryPlugins(string $dir, array $ids): array
     {
         $plugins = [];
         foreach ($ids as $id) {
             try {
-                array_push($plugins, ...OperationJournal::load($dir, $id)->locks);
+                array_push($plugins, ...OperationJournal::load($dir, $id, $this->journalKeyFile())->locks);
             } catch (JournalDamaged) {
                 // A journal may be invalid or may have closed since the scan.
             }
@@ -498,7 +498,7 @@ class PluginManager extends Base
         $names = '';
         $committed = false;
         try {
-            $snapshot = OperationJournal::load($dir, $id);
+            $snapshot = OperationJournal::load($dir, $id, $this->journalKeyFile());
             $plugins = $snapshot->locks;
             $names = implode(', ', $plugins);
             $committed = $snapshot->isCommitted();
@@ -510,7 +510,7 @@ class PluginManager extends Base
 
             return $this->withPluginLocks($snapshot->locks, function () use ($dir, $id, $snapshot, $names, $keys, &$committed): string {
                 // The writer may have published new steps or closed the journal since the scan.
-                $journal = OperationJournal::load($dir, $id);
+                $journal = OperationJournal::load($dir, $id, $this->journalKeyFile());
                 if ($journal->locks !== $snapshot->locks) {
                     throw new JournalDamaged();
                 }
@@ -641,7 +641,12 @@ class PluginManager extends Base
             $lockNames[PluginName::key($name)] ??= $name;
         }
 
-        return OperationJournal::begin(OperationJournal::defaultDir($this->container), array_values($lockNames));
+        return OperationJournal::begin(OperationJournal::defaultDir($this->container), array_values($lockNames), $this->journalKeyFile());
+    }
+
+    private function journalKeyFile(): string
+    {
+        return $this->container['modMenuJournalKeyFile'] ?? $this->activeDir() . '/' . OperationJournal::KEY_FILE;
     }
 
     /** Test seam after a journal record is durable. */

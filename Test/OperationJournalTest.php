@@ -9,6 +9,7 @@ use Pimple\Container;
 
 class OperationJournalTest extends TestCase
 {
+    private const FIXTURE_KEY = '0123456789abcdef0123456789abcdef';
     private const ID = '0123456789abcdef';
     private const LOCKS = ['Legacy', 'Successor'];
     private const REMOVE = ['op' => 'remove_copy', 'name' => 'Successor', 'role' => 'disabled', 'activated' => false];
@@ -16,11 +17,13 @@ class OperationJournalTest extends TestCase
 
     private string $root;
     private string $dir;
+    private string $keyFile;
 
     protected function setUp(): void
     {
         $this->root = sys_get_temp_dir().'/modmenu-journal-'.bin2hex(random_bytes(8));
         $this->dir = $this->root.'/journal';
+        $this->keyFile = $this->root.'/.modmenu-journal.key';
         mkdir($this->root, 0700);
     }
 
@@ -31,6 +34,9 @@ class OperationJournalTest extends TestCase
                 unlink($entry->getPathname());
             }
             rmdir($this->dir);
+        }
+        foreach (new FilesystemIterator($this->root) as $entry) {
+            unlink($entry->getPathname());
         }
         rmdir($this->root);
     }
@@ -48,13 +54,13 @@ class OperationJournalTest extends TestCase
         $this->assertSame($this->dir, OperationJournal::defaultDir($container));
         $this->assertSame([], OperationJournal::pending($this->dir));
 
-        $journal = OperationJournal::begin($this->dir, self::LOCKS);
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         $ids = OperationJournal::pending($this->dir);
         $this->assertCount(1, $ids);
         [$id] = $ids;
         $this->assertMatchesRegularExpression('/\A[0-9a-f]{16}\z/', $id);
         $this->assertJsonStringEqualsJsonString(
-            self::document($id, []),
+            self::document($id, [], key: file_get_contents($this->keyFile)),
             file_get_contents($this->dir.'/'.$id.'.json')
         );
 
@@ -70,14 +76,14 @@ class OperationJournalTest extends TestCase
             $journal->record($step);
         }
 
-        $reloaded = OperationJournal::load($this->dir, $id);
+        $reloaded = OperationJournal::load($this->dir, $id, $this->keyFile);
         $this->assertSame(self::LOCKS, $reloaded->locks);
         $this->assertSame($steps, $reloaded->steps());
 
         $steps[1]['activated'] = true;
         $reloaded->update(1, $steps[1]);
         $this->assertSame($steps, $reloaded->steps());
-        $this->assertSame($steps, OperationJournal::load($this->dir, $id)->steps());
+        $this->assertSame($steps, OperationJournal::load($this->dir, $id, $this->keyFile)->steps());
 
         $reloaded->close();
         $this->assertFileDoesNotExist($this->dir.'/'.$id.'.json');
@@ -87,33 +93,33 @@ class OperationJournalTest extends TestCase
     public function testWriteIsAtomic(): void
     {
         // Mutation: write directly to .json instead of replacing it with .tmp.
-        $journal = OperationJournal::begin($this->dir, self::LOCKS);
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         [$id] = OperationJournal::pending($this->dir);
         $file = $this->dir.'/'.$id.'.json';
         $old = fopen($file, 'rb');
         try {
             $journal->record(self::REMOVE);
-            $this->assertJsonStringEqualsJsonString(self::document($id, []), stream_get_contents($old));
+            $this->assertJsonStringEqualsJsonString(self::document($id, [], key: file_get_contents($this->keyFile)), stream_get_contents($old));
         } finally {
             fclose($old);
         }
 
         file_put_contents($file.'.tmp', '{');
         $this->assertSame([$id], OperationJournal::pending($this->dir));
-        $this->assertSame([self::REMOVE], OperationJournal::load($this->dir, $id)->steps());
+        $this->assertSame([self::REMOVE], OperationJournal::load($this->dir, $id, $this->keyFile)->steps());
     }
 
     /** @dataProvider commitRecords */
     #[DataProvider('commitRecords')]
     public function testIsCommitted(array $steps, bool $committed): void
     {
-        $journal = OperationJournal::begin($this->dir, self::LOCKS);
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         [$id] = OperationJournal::pending($this->dir);
         foreach ($steps as $step) {
             $journal->record($step);
         }
         $this->assertSame($committed, $journal->isCommitted());
-        $this->assertSame($committed, OperationJournal::load($this->dir, $id)->isCommitted());
+        $this->assertSame($committed, OperationJournal::load($this->dir, $id, $this->keyFile)->isCommitted());
     }
 
     public static function commitRecords(): iterable
@@ -130,6 +136,7 @@ class OperationJournalTest extends TestCase
     {
         // Mutations: drop a schema, name, lock, id, role or file mode check and its fixture loads.
         mkdir($this->dir, 0700);
+        $this->writeFixtureKey();
         if ($json !== null) {
             $file = $this->dir.'/'.$id.'.json';
             file_put_contents($file, $json);
@@ -137,7 +144,7 @@ class OperationJournalTest extends TestCase
         }
 
         $this->expectException(JournalDamaged::class);
-        OperationJournal::load($this->dir, $id);
+        OperationJournal::load($this->dir, $id, $this->keyFile);
     }
 
     public static function hostileRecords(): iterable
@@ -147,8 +154,8 @@ class OperationJournalTest extends TestCase
         yield 'group and world readable file' => [$id, self::document($id, []), 0644];
         yield 'owner read-only file' => [$id, self::document($id, []), 0400];
         yield 'bad JSON' => [$id, '{'];
-        yield 'wrong schema version' => [$id, self::document($id, [], ['v' => 2])];
-        yield 'string schema version' => [$id, self::document($id, [], ['v' => '1'])];
+        yield 'wrong schema version' => [$id, self::document($id, [], ['v' => 1])];
+        yield 'string schema version' => [$id, self::document($id, [], ['v' => '2'])];
         yield 'unknown document field' => [$id, self::document($id, [], ['url' => '/tmp/foreign'])];
         yield 'non-hex filename' => ['nonhex', self::document('nonhex', [])];
         yield 'absolute document id' => [$id, self::document('/tmp/foreign', [])];
@@ -208,22 +215,22 @@ class OperationJournalTest extends TestCase
     public function testInvalidInputDoesNotChangeTheJournal(): void
     {
         // Mutations: skip validation before writing or let update add a step.
-        $this->assertRejected(fn () => OperationJournal::begin($this->dir, ['/tmp/foreign']));
+        $this->assertRejected(fn () => OperationJournal::begin($this->dir, ['/tmp/foreign'], $this->keyFile));
         $this->assertSame([], OperationJournal::pending($this->dir));
 
-        $journal = OperationJournal::begin($this->dir, self::LOCKS);
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         [$id] = OperationJournal::pending($this->dir);
         $journal->record(self::REMOVE);
         $this->assertRejected(fn () => $journal->record(['role' => '/tmp'] + self::REMOVE));
         $this->assertRejected(fn () => $journal->update(1, self::REMOVE));
         $this->assertRejected(fn () => $journal->update(0, ['path' => '/tmp'] + self::REMOVE));
         $this->assertSame([self::REMOVE], $journal->steps());
-        $this->assertSame([self::REMOVE], OperationJournal::load($this->dir, $id)->steps());
+        $this->assertSame([self::REMOVE], OperationJournal::load($this->dir, $id, $this->keyFile)->steps());
     }
 
     public function testCommitSealsJournalWrites(): void
     {
-        $journal = OperationJournal::begin($this->dir, self::LOCKS);
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         [$id] = OperationJournal::pending($this->dir);
         $journal->record(self::REMOVE);
         $this->assertRejected(fn () => $journal->update(0, self::COMMIT));
@@ -232,7 +239,7 @@ class OperationJournalTest extends TestCase
         $this->assertRejected(fn () => $journal->record(self::COMMIT));
         $this->assertRejected(fn () => $journal->update(0, self::COMMIT));
         $this->assertRejected(fn () => $journal->update(1, self::REMOVE));
-        $this->assertSame([self::REMOVE, self::COMMIT], OperationJournal::load($this->dir, $id)->steps());
+        $this->assertSame([self::REMOVE, self::COMMIT], OperationJournal::load($this->dir, $id, $this->keyFile)->steps());
     }
 
     public function testFilesAreOwnerOnly(): void
@@ -240,8 +247,10 @@ class OperationJournalTest extends TestCase
         // Mutation: use the caller's permissive umask to write the directory or file.
         $mask = umask(0000);
         try {
-            $journal = OperationJournal::begin($this->dir, self::LOCKS);
+            $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
             $this->assertSame(0700, fileperms($this->dir) & 0777);
+            $this->assertSame(0600, fileperms($this->keyFile) & 07777);
+            $this->assertSame(32, filesize($this->keyFile));
             [$id] = OperationJournal::pending($this->dir);
             $file = $this->dir.'/'.$id.'.json';
             $this->assertSame(0600, fileperms($file) & 0777);
@@ -256,7 +265,7 @@ class OperationJournalTest extends TestCase
     public function testCloseReportsAnUnlinkFailure(): void
     {
         // Mutation: ignore a failed unlink and report success.
-        $journal = OperationJournal::begin($this->dir, self::LOCKS);
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         [$id] = OperationJournal::pending($this->dir);
         $path = $this->dir.'/'.$id.'.json';
         unlink($path);
@@ -271,9 +280,125 @@ class OperationJournalTest extends TestCase
         }
     }
 
-    private static function document(string $id, array $steps, array $overrides = []): string
+    /** @dataProvider unsafeKeys */
+    #[DataProvider('unsafeKeys')]
+    public function testUnsafeKeysAreRefusedForWritingAndLoading(string $case): void
     {
-        return json_encode($overrides + ['v' => 1, 'id' => $id, 'locks' => self::LOCKS, 'steps' => $steps], JSON_THROW_ON_ERROR);
+        // Mutation: omit key file type, mode, size or ownership validation.
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        $journal->record(self::REMOVE);
+        [$id] = OperationJournal::pending($this->dir);
+        $before = file_get_contents($this->dir.'/'.$id.'.json');
+        $key = file_get_contents($this->keyFile);
+
+        switch ($case) {
+            case 'symlink':
+                rename($this->keyFile, $this->keyFile.'.target');
+                symlink($this->keyFile.'.target', $this->keyFile);
+                break;
+            case 'wrong mode':
+                chmod($this->keyFile, 0400);
+                break;
+            case 'wrong size':
+                file_put_contents($this->keyFile, $key.'x');
+                break;
+            case 'wrong owner':
+                if (! function_exists('posix_geteuid') || posix_geteuid() !== 0 || ! @chown($this->keyFile, 65534)) {
+                    $this->markTestSkipped('Changing key ownership requires root with chown permission.');
+                }
+                break;
+        }
+
+        $this->assertRejected(fn () => OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile));
+        $this->assertSame([$id], OperationJournal::pending($this->dir));
+        $this->assertSame($before, file_get_contents($this->dir.'/'.$id.'.json'));
+        $this->expectException(JournalDamaged::class);
+        OperationJournal::load($this->dir, $id, $this->keyFile);
+    }
+
+    public static function unsafeKeys(): iterable
+    {
+        foreach (['symlink', 'wrong mode', 'wrong size', 'wrong owner'] as $case) {
+            yield $case => [$case];
+        }
+    }
+
+    public function testConcurrentFirstWritesShareOneKey(): void
+    {
+        // Mutation: publish the key with an overwriting rename or use a losing worker's key.
+        if (! function_exists('pcntl_fork') || ! function_exists('pcntl_exec')) {
+            $this->markTestSkipped('pcntl is not available.');
+        }
+        $gate = $this->root.'/start';
+        $parent = fopen($gate, 'x');
+        flock($parent, LOCK_EX);
+        $pid = pcntl_fork();
+        $this->assertGreaterThanOrEqual(0, $pid);
+        if ($pid === 0) {
+            try {
+                fclose($parent);
+                $child = fopen($gate, 'r');
+                flock($child, LOCK_EX);
+                fclose($child);
+                OperationJournal::begin($this->dir, ['Child'], $this->keyFile);
+                pcntl_exec('/bin/true');
+            } catch (Throwable) {
+                pcntl_exec('/bin/false');
+            }
+            exit(1);
+        }
+
+        fclose($parent);
+        try {
+            OperationJournal::begin($this->dir, ['Parent'], $this->keyFile);
+        } finally {
+            pcntl_waitpid($pid, $status);
+            unlink($gate);
+        }
+
+        $this->assertTrue(pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0);
+        $this->assertSame(['.modmenu-journal.key', 'journal'], array_values(array_diff(scandir($this->root), ['.', '..'])));
+        $locks = [];
+        foreach (OperationJournal::pending($this->dir) as $id) {
+            $locks[] = OperationJournal::load($this->dir, $id, $this->keyFile)->locks;
+        }
+        $this->assertEqualsCanonicalizing([['Parent'], ['Child']], $locks);
+    }
+
+    public function testSignatureCoversJournalRecords(): void
+    {
+        // Mutation: omit steps from the signature or skip verifying it.
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        $journal->record(self::REMOVE);
+        [$id] = OperationJournal::pending($this->dir);
+        $file = $this->dir.'/'.$id.'.json';
+        $document = json_decode(file_get_contents($file), true, flags: JSON_THROW_ON_ERROR);
+        $document['steps'][0]['activated'] = true;
+        file_put_contents($file, json_encode($document, JSON_THROW_ON_ERROR));
+
+        $this->expectException(JournalDamaged::class);
+        OperationJournal::load($this->dir, $id, $this->keyFile);
+    }
+
+    private function writeFixtureKey(): void
+    {
+        file_put_contents($this->keyFile, self::FIXTURE_KEY);
+        chmod($this->keyFile, 0600);
+    }
+
+    private static function document(string $id, array $steps, array $overrides = [], string $key = self::FIXTURE_KEY): string
+    {
+        $fields = ['v' => 2, 'id' => $id, 'locks' => self::LOCKS, 'steps' => $steps];
+        $document = $overrides + $fields;
+        $canonical = array_replace($fields, array_intersect_key($document, $fields));
+        if (is_array($canonical['steps'])) {
+            foreach ($canonical['steps'] as &$step) {
+                ksort($step, SORT_STRING);
+            }
+            unset($step);
+        }
+        $document['mac'] = hash_hmac('sha256', json_encode($canonical, JSON_THROW_ON_ERROR), $key);
+        return json_encode($document, JSON_THROW_ON_ERROR);
     }
 
     private function assertRejected(callable $write): void

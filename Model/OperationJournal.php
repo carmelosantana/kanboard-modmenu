@@ -13,11 +13,15 @@ use Pimple\Container;
  */
 final class OperationJournal
 {
-    private const VERSION = 1;
+    public const KEY_FILE = '.modmenu-journal.key';
+
+    private const VERSION = 2;
+    private const KEY_BYTES = 32;
 
     private function __construct(
         private readonly string $dir,
         private readonly string $id,
+        private readonly string $key,
         public readonly array $locks,
         private array $steps = []
     ) {
@@ -28,13 +32,26 @@ final class OperationJournal
         return PrivateState::defaultDir($container).'/journal';
     }
 
-    public static function begin(string $dir, array $lockNames): self
+    public static function begin(string $dir, array $lockNames, string $keyFile): self
     {
         if (! self::validLocks($lockNames)) {
             throw self::writeFailed();
         }
 
-        $journal = new self($dir, bin2hex(random_bytes(8)), $lockNames);
+        try {
+            $key = self::readKey($keyFile);
+            if ($key === null) {
+                self::publishKey($keyFile);
+                $key = self::readKey($keyFile) ?? throw new JournalDamaged();
+            }
+        } catch (JournalDamaged) {
+            throw self::writeFailed();
+        }
+        // Another worker may have just published the key. Sync the directory
+        // before publishing any journal signed with it.
+        self::syncDirectory(dirname($keyFile));
+
+        $journal = new self($dir, bin2hex(random_bytes(8)), $key, $lockNames);
         $journal->write([]);
 
         return $journal;
@@ -70,7 +87,7 @@ final class OperationJournal
             || ! @unlink($this->path())) {
             throw new ModMenuException(t('ModMenu could not close its operation journal.'));
         }
-        $this->syncDirectory();
+        self::syncDirectory($this->dir);
     }
 
     /** @return list<string> */
@@ -95,7 +112,7 @@ final class OperationJournal
         return $ids;
     }
 
-    public static function load(string $dir, string $id): self
+    public static function load(string $dir, string $id, string $keyFile): self
     {
         if (! self::isId($id) || SecureFile::inspect($dir, true, self::damaged(...)) === null) {
             throw new JournalDamaged();
@@ -115,9 +132,10 @@ final class OperationJournal
         }
 
         if (! is_object($document)
-            || ! self::hasKeys((array) $document, ['id', 'locks', 'steps', 'v'])
+            || ! self::hasKeys((array) $document, ['id', 'locks', 'mac', 'steps', 'v'])
             || $document->v !== self::VERSION || $document->id !== $id
-            || ! self::validLocks($document->locks) || ! is_array($document->steps)) {
+            || ! self::validLocks($document->locks) || ! is_array($document->steps)
+            || ! is_string($document->mac)) {
             throw new JournalDamaged();
         }
 
@@ -130,7 +148,12 @@ final class OperationJournal
             $steps[] = (array) $step;
         }
 
-        return new self($dir, $id, $document->locks, $steps);
+        $key = self::readKey($keyFile);
+        if ($key === null || ! hash_equals(self::mac(self::document($id, $document->locks, $steps), $key), $document->mac)) {
+            throw new JournalDamaged();
+        }
+
+        return new self($dir, $id, $key, $document->locks, $steps);
     }
 
     private function writeStep(int $i, array $step): void
@@ -150,13 +173,64 @@ final class OperationJournal
         SecureFile::ensureDir($this->dir, self::damaged(...), self::writeFailed(...));
         $path = $this->path();
         $temp = $path.'.tmp';
-        $json = json_encode([
-            'v' => self::VERSION,
-            'id' => $this->id,
-            'locks' => $this->locks,
-            'steps' => $steps,
-        ], JSON_THROW_ON_ERROR);
+        $document = self::document($this->id, $this->locks, $steps);
+        $document['mac'] = self::mac($document, $this->key);
+        self::writeTemp($temp, json_encode($document, JSON_THROW_ON_ERROR));
+        if (! @rename($temp, $path)) {
+            @unlink($temp);
+            throw self::writeFailed();
+        }
+        self::syncDirectory($this->dir);
+    }
 
+    private static function document(string $id, array $locks, array $steps): array
+    {
+        return ['v' => self::VERSION, 'id' => $id, 'locks' => $locks, 'steps' => $steps];
+    }
+
+    private static function mac(array $document, string $key): string
+    {
+        // Keep the order of both lists and canonicalize the fields of each step.
+        foreach ($document['steps'] as $i => $step) {
+            ksort($step, SORT_STRING);
+            $document['steps'][$i] = $step;
+        }
+        return hash_hmac('sha256', json_encode($document, JSON_THROW_ON_ERROR), $key);
+    }
+
+    private static function readKey(string $path): ?string
+    {
+        $stat = SecureFile::inspect($path, false, self::damaged(...));
+        if ($stat === null) {
+            return null;
+        }
+        if (($stat['mode'] & 07777) !== 0600 || $stat['size'] !== self::KEY_BYTES
+            || ($handle = @fopen($path, 'rb')) === false) {
+            throw new JournalDamaged();
+        }
+        try {
+            $key = SecureFile::sameFile($handle, $stat) ? @stream_get_contents($handle, self::KEY_BYTES + 1) : false;
+        } finally {
+            fclose($handle);
+        }
+        if ($key === false || strlen($key) !== self::KEY_BYTES) {
+            throw new JournalDamaged();
+        }
+        return $key;
+    }
+
+    private static function publishKey(string $path): void
+    {
+        $temp = $path.'.'.bin2hex(random_bytes(8)).'.tmp';
+        self::writeTemp($temp, random_bytes(self::KEY_BYTES));
+        // link() publishes the complete key only if the destination is absent.
+        // The caller reads the winner's file even if this link failed.
+        @link($temp, $path);
+        @unlink($temp);
+    }
+
+    private static function writeTemp(string $temp, string $contents): void
+    {
         $mask = umask(0077);
         try {
             $handle = @fopen($temp, 'xb');
@@ -168,20 +242,19 @@ final class OperationJournal
         }
 
         $written = @chmod($temp, 0600)
-            && @fwrite($handle, $json) === strlen($json)
+            && @fwrite($handle, $contents) === strlen($contents)
             && @fflush($handle)
             && (! function_exists('fsync') || @fsync($handle));
         $closed = @fclose($handle);
-        if (! $written || ! $closed || ! @rename($temp, $path)) {
+        if (! $written || ! $closed) {
             @unlink($temp);
             throw self::writeFailed();
         }
-        $this->syncDirectory();
     }
 
-    private function syncDirectory(): void
+    private static function syncDirectory(string $dir): void
     {
-        if (function_exists('fsync') && ($handle = @fopen($this->dir, 'rb')) !== false) {
+        if (function_exists('fsync') && ($handle = @fopen($dir, 'rb')) !== false) {
             @fsync($handle);
             @fclose($handle);
         }
