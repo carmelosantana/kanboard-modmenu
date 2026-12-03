@@ -869,29 +869,26 @@ class PluginManager extends Base
                     continue;
                 }
                 if (is_link($parked) || ! is_dir($parked)) {
-                    throw new JournalDamaged();
+                    throw $this->unsafeMoveAside($name, $original === $source ? $from : $to, $parked);
                 }
                 if (! $this->renameDir($parked, $original)) {
                     throw new ModMenuException(t('Could not restore "%s".', $name));
                 }
                 break;
             }
-            // A fresh install can be interrupted before publication or after its rollback removed it.
-            if (@lstat($source) === false && @lstat($destination) === false) {
-                if ($step['new_copy'] ?? false) {
-                    return;
-                }
-                throw new JournalDamaged();
-            }
         }
 
-        if (@lstat($source) !== false && (is_link($destination) || (@lstat($destination) !== false && ! is_dir($destination)))) {
+        if (is_link($destination) || (@lstat($destination) !== false && ! is_dir($destination))) {
             $root = $step['to'] === 'active' ? 'plugins' : 'modmenu_disabled';
             throw new ModMenuException(t('Could not restore "%s": %s is in the way. Move it out of the way, then retry.', $name, $root . '/' . $name));
         }
         if (! is_dir($destination)) {
             if (@lstat($source) === false) {
-                throw new JournalDamaged();
+                // A fresh install can be interrupted before publication or after its rollback removed it.
+                if (($step['new_copy'] ?? false) && @lstat($destination) === false) {
+                    return;
+                }
+                throw new ModMenuException(t('Could not restore "%s": no copy was found in the plugins folder, the disabled folder or a move folder. Put the copy back, or move the journal file out of the plugins folder (keep a copy), then retry.', $name));
             }
             $this->move($name, $from, $to, $aside);
         }
@@ -902,6 +899,12 @@ class PluginManager extends Base
                 $this->removePluginCopy($name, $parked, $cleanupFailed);
             }
         }
+    }
+
+    private function unsafeMoveAside(string $name, string $root, string $parked): ModMenuException
+    {
+        $label = $root === $this->activeDir() ? 'plugins' : 'modmenu_disabled';
+        return new ModMenuException(t('Could not restore "%s": %s is not a plugin folder. Move it out of the way, then retry.', $name, $label . '/' . basename($parked)));
     }
 
     /** Check the installed metadata against the state the confirmed plan would produce. */
@@ -1522,7 +1525,7 @@ class PluginManager extends Base
         $parkedSource = $aside !== null && @lstat($src) === false && @lstat($aside) !== false;
 
         if ($parkedSource && (is_link($aside) || ! is_dir($aside))) {
-            throw new JournalDamaged();
+            throw $this->unsafeMoveAside($name, $from, $aside);
         }
         if (! $parkedSource && ! is_dir($src)) {
             throw new ModMenuException(t('Plugin "%s" was not found.', $name));

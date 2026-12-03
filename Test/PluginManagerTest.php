@@ -1579,23 +1579,23 @@ class PluginManagerTest extends Base
 
     /** @dataProvider missingMoveCopies */
     #[\PHPUnit\Framework\Attributes\DataProvider('missingMoveCopies')]
-    public function testInterruptedMoveWithoutEitherEndpointIsQuarantined(bool $earlierInstall): void
+    public function testInterruptedMoveWithoutAnyCopyBlocksRollback(bool $earlierInstall): void
     {
         $dir = $this->recoveryJournalDir();
         $journal = OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile());
+        $earlierAside = 'fedcba9876543210';
         if ($earlierInstall) {
-            $journal->record(['op' => 'remove_copy', 'name' => 'Alpha', 'role' => 'disabled', 'activated' => false, 'aside' => '0123456789abcdef']);
+            $this->seedPlugin($this->active, '.modmenu-move-' . $earlierAside, '1.0.0');
+            $journal->record(['op' => 'remove_copy', 'name' => 'Alpha', 'role' => 'disabled', 'activated' => false, 'aside' => $earlierAside]);
         }
         $journal->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'active', 'to' => 'disabled', 'aside' => '0123456789abcdef']);
-        [$id] = OperationJournal::pending($dir);
 
-        $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted($recovery));
-        $this->assertSame('complete', $recovery['status']);
-        $this->assertSame('damaged', $recovery['journals'][$id]['outcome']);
-        $this->assertSame(['Alpha'], $recovery['journals'][$id]['plugins']);
+        $detail = 'Could not restore "Alpha": no copy was found in the plugins folder, the disabled folder or a move folder. Put the copy back, or move the journal file out of the plugins folder (keep a copy), then retry.';
+        $this->assertRollbackBlocked($journal, $dir, $detail, $recovery);
         $this->assertFalse($recovery['changed']);
-        $this->assertFileExists($dir . '/' . $id . '.invalid.php');
-        $this->assertSame([], OperationJournal::pending($dir));
+        if ($earlierInstall) {
+            $this->assertFileExists($this->active . '/.modmenu-move-' . $earlierAside . '/Plugin.php');
+        }
     }
 
     public static function missingMoveCopies(): iterable
@@ -1606,12 +1606,15 @@ class PluginManagerTest extends Base
 
     /** @dataProvider restoreObstructions */
     #[\PHPUnit\Framework\Attributes\DataProvider('restoreObstructions')]
-    public function testObstructedRestoreKeepsSourceAndNamesPath(?string $linkTarget, string $toRole, string $relativePath): void
+    public function testObstructedRestoreKeepsSourceAndNamesPath(?string $linkTarget, string $toRole, string $relativePath, bool $parked = false): void
     {
         $paths = ['active' => $this->active, 'disabled' => $this->disabled];
         $fromRole = $toRole === 'active' ? 'disabled' : 'active';
-        $this->seedPlugin($paths[$fromRole], 'Alpha', '1.0.0');
-        $source = $paths[$fromRole] . '/Alpha';
+        $aside = '0123456789abcdef';
+        $sourceName = $parked ? '.modmenu-move-' . $aside : 'Alpha';
+        $this->seedPlugin($paths[$fromRole], $sourceName, '1.0.0');
+        $source = $paths[$fromRole] . '/' . $sourceName;
+        $sourceContents = file_get_contents($source . '/plugin.json');
         $destination = $paths[$toRole] . '/Alpha';
         $target = $linkTarget === null ? $destination : $this->root . '/' . $linkTarget;
         if ($linkTarget === 'directory') {
@@ -1628,17 +1631,15 @@ class PluginManagerTest extends Base
             $obstructionInode = lstat($destination)['ino'];
             $dir = $this->recoveryJournalDir();
             $journal = OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile());
-            $journal->record(['op' => 'move', 'name' => 'Alpha', 'from' => $fromRole, 'to' => $toRole, 'aside' => '0123456789abcdef']);
+            $journal->record(['op' => 'move', 'name' => 'Alpha', 'from' => $fromRole, 'to' => $toRole, 'aside' => $aside]);
             $detail = 'Could not restore "Alpha": ' . $relativePath . ' is in the way. Move it out of the way, then retry.';
-            $expected = ['outcome' => 'rollback_blocked', 'plugins' => ['Alpha'], 'detail' => htmlspecialchars($detail)];
 
             for ($attempt = 0; $attempt < 2; $attempt++) {
-                $this->manager->recoverInterrupted($recovery);
-                $this->assertSame($expected, $recovery['journals'][$journal->id]);
+                $this->assertRollbackBlocked($journal, $dir, $detail, $recovery);
                 $this->assertFalse($recovery['changed']);
-                $this->assertSame([$journal->id], OperationJournal::pending($dir));
                 clearstatcache(true);
                 $this->assertSame($sourceInode, lstat($source)['ino']);
+                $this->assertSame($sourceContents, file_get_contents($source . '/plugin.json'));
                 $this->assertSame($obstructionInode, lstat($destination)['ino']);
                 $this->assertSame('obstruction', file_get_contents($marker));
                 if ($linkTarget !== null) {
@@ -1657,6 +1658,80 @@ class PluginManagerTest extends Base
         yield 'regular file' => [null, 'active', 'plugins/Alpha'];
         yield 'symlink to a file' => ['file', 'disabled', 'modmenu_disabled/Alpha'];
         yield 'symlink to a directory' => ['directory', 'active', 'plugins/Alpha'];
+        foreach (['active' => 'plugins/Alpha', 'disabled' => 'modmenu_disabled/Alpha'] as $role => $path) {
+            yield "parked source and file restoring to $role" => [null, $role, $path, true];
+            yield "parked source and directory symlink restoring to $role" => ['directory', $role, $path, true];
+        }
+    }
+
+    /** @dataProvider unsafeMoveAsides */
+    #[\PHPUnit\Framework\Attributes\DataProvider('unsafeMoveAsides')]
+    public function testUnsafeMoveAsideBlocksRollback(array $step, string $parkedRoot, string $relativeRoot, bool $symlink): void
+    {
+        $aside = '0123456789abcdef';
+        $asideName = '.modmenu-move-' . $aside;
+        $parked = $this->{$parkedRoot} . '/' . $asideName;
+        $target = $this->root . '/target';
+        if ($symlink) {
+            mkdir($target);
+            $this->assertTrue(symlink($target, $parked));
+        } else {
+            file_put_contents($parked, 'obstruction');
+        }
+
+        try {
+            $dir = $this->recoveryJournalDir();
+            $journal = OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile());
+            $journal->record($step + ['name' => 'Alpha', 'aside' => $aside]);
+            $detail = 'Could not restore "Alpha": ' . $relativeRoot . '/' . $asideName . ' is not a plugin folder. Move it out of the way, then retry.';
+            $this->assertRollbackBlocked($journal, $dir, $detail, $recovery);
+            if ($symlink) {
+                $this->assertSame($target, readlink($parked));
+            } else {
+                $this->assertSame('obstruction', file_get_contents($parked));
+            }
+        } finally {
+            if (is_link($parked)) {
+                unlink($parked);
+            }
+        }
+    }
+
+    public static function unsafeMoveAsides(): iterable
+    {
+        $move = ['op' => 'move', 'from' => 'disabled', 'to' => 'active'];
+        $removeCopy = ['op' => 'remove_copy', 'role' => 'disabled', 'activated' => true];
+        foreach (['file' => false, 'directory symlink' => true] as $type => $symlink) {
+            yield "undo move with a $type in disabled" => [$move, 'disabled', 'modmenu_disabled', $symlink];
+            yield "undo move with a $type in active" => [$move, 'active', 'plugins', $symlink];
+            yield "undo remove_copy with a $type in active" => [$removeCopy, 'active', 'plugins', $symlink];
+        }
+    }
+
+    public function testJournalStepOutsideItsLocksIsQuarantined(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $this->seedPlugin($this->disabled, 'Beta', '1.0.0');
+        $journal = OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile());
+        $journal->record(['op' => 'remove_copy', 'name' => 'Beta', 'role' => 'disabled', 'activated' => false, 'aside' => '0123456789abcdef']);
+
+        $this->manager->recoverInterrupted($recovery);
+        $this->assertSame('damaged', $recovery['journals'][$journal->id]['outcome']);
+        $this->assertFileExists($dir . '/' . $journal->id . '.invalid.php');
+        $this->assertSame([], OperationJournal::pending($dir));
+        $this->assertFileExists($this->disabled . '/Beta/Plugin.php');
+    }
+
+    private function assertRollbackBlocked(OperationJournal $journal, string $dir, string $detail, ?array &$recovery): void
+    {
+        $this->manager->recoverInterrupted($recovery);
+        $this->assertSame(
+            ['outcome' => 'rollback_blocked', 'plugins' => ['Alpha'], 'detail' => htmlspecialchars($detail)],
+            $recovery['journals'][$journal->id]
+        );
+        $this->assertSame('blocked', $recovery['status']);
+        $this->assertSame([$journal->id], OperationJournal::pending($dir));
+        $this->assertFileDoesNotExist($dir . '/' . $journal->id . '.invalid.php');
     }
 
     /** @dataProvider recoveryOutcomes */
@@ -2216,21 +2291,19 @@ class PluginManagerTest extends Base
         }
     }
 
-    public function testInterruptedMoveWithNonDirectoryDestinationIsQuarantined(): void
+    public function testInterruptedMoveWithOnlyAnObstructionBlocksRollback(): void
     {
         $dir = $this->recoveryJournalDir();
         $obstruction = $this->active . '/Alpha';
         file_put_contents($obstruction, 'keep');
-        OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile())
-            ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
-        [$id] = OperationJournal::pending($dir);
+        $journal = OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile());
+        $journal->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
 
-        $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted());
-        $this->assertSame([], OperationJournal::pending($dir));
-        $this->assertFileExists($dir . '/' . $id . '.invalid.php');
+        $detail = 'Could not restore "Alpha": plugins/Alpha is in the way. Move it out of the way, then retry.';
+        $this->assertRollbackBlocked($journal, $dir, $detail, $recovery);
         $this->assertSame('keep', file_get_contents($obstruction));
         $this->assertDirectoryDoesNotExist($this->disabled . '/Alpha');
-        $this->assertSame([], $this->manager->recoverInterrupted());
+        $this->assertRollbackBlocked($journal, $dir, $detail, $recovery);
     }
 
     public function testCommittedJournalIsFinishedNotUndone(): void

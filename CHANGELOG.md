@@ -11,8 +11,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Keep signed recovery journals and locks in `plugins/.modmenu-state/`. This keeps someone who can write only to Kanboard's data folder from deleting or replacing a new journal or bypassing a plugin lock (Kanboard #7844).
 - Check for pending journals under the plugin lock before any change. Recovery leaves overlapping journals pending and can still recover healthy journals alongside damaged ones (Kanboard #7847).
-- Report recovery outcomes per journal. Blocked rollback, pending cleanup, damaged journals that cannot be set aside and unsafe recovery paths now identify what needs attention. “Try again in a moment” remains the message for lock contention (Kanboard #7842).
-- If a file or symlink obstructs a restore, keep the source and name the path to move aside (Kanboard #7845).
+- Report recovery outcomes per journal. Blocked rollback, pending cleanup, damaged journals that cannot be set aside and unsafe recovery paths now identify what needs attention. A missing copy during rollback blocks changes and names the valid journal, which stays pending. “Try again in a moment” remains the message for lock contention (Kanboard #7842).
+- If a file or symlink obstructs a restore, keep the source and name the path to move aside. This also protects copies parked during an interrupted undo (Kanboard #7845).
 - Reload Installed and Browse when the current request's recovery changes the active plugins, up to three redirects. Show cleanup notices as warnings using failure styling while allowing unrelated plugin changes (Kanboard #7843).
 - Retry cleanup of previous copies after committed dependency updates and clean up parking folders recorded during cross-filesystem undo. Use a content fingerprint to verify the published copy before removing its predecessor, so committed cleanup can finish and Migrate works with archives that have no manifest version (Kanboard #7841, #7848).
 - Run the ownership tests as root in a dedicated ModMenu CI job that fails if any ownership case is skipped (Kanboard #7846).
