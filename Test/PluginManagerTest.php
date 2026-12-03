@@ -1050,6 +1050,36 @@ class PluginManagerTest extends Base
         $this->assertLegacyMoveIsRecovered();
     }
 
+    /** @dataProvider idleRecoveryDirectories */
+    #[\PHPUnit\Framework\Attributes\DataProvider('idleRecoveryDirectories')]
+    public function testIdleRecoveryLeavesPluginsDirectoryUntouched(string $directory): void
+    {
+        $this->seedPlugin($this->active, 'Alpha', '1.0.0');
+        $journalDir = match ($directory) {
+            'legacy' => $this->legacyJournalDir(),
+            'current' => $this->recoveryJournalDir(),
+            default => null,
+        };
+        if ($journalDir !== null) {
+            mkdir($journalDir, 0700, true);
+        }
+        $entries = scandir($this->active);
+        $stateDir = dirname($this->recoveryJournalDir());
+        $stateEntries = is_dir($stateDir) ? scandir($stateDir) : null;
+
+        $this->assertSame([], $this->manager->recoverInterrupted($recovery));
+        $this->assertSame(['status' => 'complete', 'plugins' => [], 'changed' => false], $recovery);
+        $this->assertSame($entries, scandir($this->active));
+        $this->assertSame($stateEntries, is_dir($stateDir) ? scandir($stateDir) : null);
+    }
+
+    public static function idleRecoveryDirectories(): iterable
+    {
+        yield 'fresh install' => ['none'];
+        yield 'empty legacy directory' => ['legacy'];
+        yield 'empty current directory' => ['current'];
+    }
+
     public function testImportRunsWithoutStateFolder(): void
     {
         $this->assertDirectoryDoesNotExist(dirname($this->recoveryJournalDir()));
@@ -1336,7 +1366,7 @@ class PluginManagerTest extends Base
         $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted());
     }
 
-    public function testRecoveryLockLivesInStateFolder(): void
+    public function testIdleRecoveryDoesNotTakeExistingRecoveryLock(): void
     {
         mkdir($this->recoveryJournalDir(), 0700, true);
         $path = $this->active . '/.modmenu-state/recover.lock';
@@ -1345,7 +1375,7 @@ class PluginManagerTest extends Base
         try {
             $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
             $this->assertSame([], $this->manager->recoverInterrupted($recovery));
-            $this->assertSame(['status' => 'busy', 'plugins' => [], 'changed' => false], $recovery);
+            $this->assertSame(['status' => 'complete', 'plugins' => [], 'changed' => false], $recovery);
         } finally {
             fclose($lock);
         }

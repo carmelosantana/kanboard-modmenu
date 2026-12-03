@@ -15,8 +15,8 @@ final class LegacyJournal
 
     public static function hasPending(string $legacyDir, string $keyFile): bool
     {
-        clearstatcache(true, $legacyDir);
-        return @lstat($legacyDir) !== false || self::markerIds(dirname($keyFile)) !== [];
+        // Markerless v3 journals still need to be quarantined.
+        return self::markerIds(dirname($keyFile)) !== [] || self::journalIds($legacyDir) !== [];
     }
 
     /**

@@ -410,9 +410,9 @@ class PluginManager extends Base
         $damaged = static fn () => new JournalDamaged();
         $lockFailed = static fn () => new ModMenuException(t('ModMenu could not lock its operation journal for recovery.'));
         try {
-            $hasJournalDir = SecureFile::inspect($stateDir, true, $damaged) !== null
-                && SecureFile::inspect($dir, true, $damaged) !== null;
-            if (! $hasJournalDir && ! LegacyJournal::hasPending($legacyDir, $keyFile)) {
+            if (OperationJournal::pending($dir) === [] && ! LegacyJournal::hasPending($legacyDir, $keyFile)) {
+                // Expired temporary files can be removed without opening a recovery lock.
+                $this->removeStaleJournalTemps($dir);
                 return [];
             }
             SecureFile::ensureDir($stateDir, $damaged, $lockFailed);
