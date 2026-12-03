@@ -223,7 +223,11 @@ class PluginSwap
         return $this->discard($prev);
     }
 
-    /** Discard the previous copy only when the published tree still matches the journal. */
+    /**
+     * Discard the previous copy only when the published tree still matches the journal.
+     *
+     * @throws ModMenuException when the published copy matches but discard fails
+     */
     public function finalizeCopy(string $name, string $copy): bool
     {
         $previous = $this->previousDir($name);
@@ -235,7 +239,13 @@ class PluginSwap
         } catch (ModMenuException) {
             return false;
         }
-        return $published === $copy && $this->discard($previous);
+        if ($published !== $copy) {
+            return false;
+        }
+        if (! $this->discard($previous)) {
+            throw new ModMenuException(t('Could not discard %s.', basename($previous)));
+        }
+        return true;
     }
 
     /** Hash the tree's relative paths, entry types and file contents. */

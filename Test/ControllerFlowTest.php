@@ -11,6 +11,7 @@ use Kanboard\Plugin\ModMenu\Model\GithubUrl;
 use Kanboard\Plugin\ModMenu\Model\OperationJournal;
 use Kanboard\Plugin\ModMenu\Model\PrivateState;
 use Kanboard\Plugin\ModMenu\Model\PluginManager;
+use Kanboard\Plugin\ModMenu\Model\PluginSwap;
 use Kanboard\Plugin\ModMenu\Model\SourceRepository;
 use Kanboard\Core\Http\Request;
 use Kanboard\Core\Controller\AccessForbiddenException;
@@ -1139,7 +1140,7 @@ class ControllerFlowTest extends Base
     public function testUploadHonorsRecoveryOutcome(bool $blocked): void
     {
         $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
-            ->onlyMethods(['installFromFile', 'removeTree', 'quarantinePluginCopy'])->getMock();
+            ->onlyMethods(['installFromFile', 'activeSwap'])->getMock();
         if ($blocked) {
             [, $notice] = $this->rollbackBlockedFixture($manager);
         } else {
@@ -1177,16 +1178,22 @@ class ControllerFlowTest extends Base
     private function cleanupPendingFixture(?PluginManager $manager = null): array
     {
         $manager ??= $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
-            ->onlyMethods(['removeTree', 'quarantinePluginCopy'])->getMock();
+            ->onlyMethods(['activeSwap'])->getMock();
         $this->migrationFixture(harbor: ['version' => '1.0.0'], manager: $manager);
         $active = $this->migrationFixtureRoot . '/active';
         $previous = $active . '/.modmenu-previous-ShadcnTheme';
         file_put_contents($active . '/ShadcnTheme/plugin.json', '{"version":"2.0.0"}');
         mkdir($previous);
-        $manager->method('removeTree')->with($previous)->willReturn(false);
-        $manager->method('quarantinePluginCopy')->with($previous)->willReturn(false);
+        $swap = $this->getMockBuilder(PluginSwap::class)->setConstructorArgs([$active])
+            ->onlyMethods(['discard'])->getMock();
+        $swap->method('discard')->with($previous)->willReturn(false);
+        $manager->method('activeSwap')->willReturn($swap);
         $journal = OperationJournal::begin($this->recoveryJournalDir(), ['ShadcnTheme'], $this->journalKeyFile());
-        $journal->record(['op' => 'finalize', 'name' => 'ShadcnTheme', 'version' => '2.0.0']);
+        $journal->record([
+            'op' => 'finalize',
+            'name' => 'ShadcnTheme',
+            'copy' => PluginSwap::fingerprint($active . '/ShadcnTheme'),
+        ]);
         $journal->record(['op' => 'commit']);
         $notice = "An interrupted ModMenu change to ShadcnTheme finished, but ModMenu couldn't remove an old copy (journal {$journal->id}): Could not discard .modmenu-previous-ShadcnTheme. Other plugins can still be changed. ModMenu retries the cleanup on each visit.";
         return [$manager, $journal, htmlspecialchars($notice)];
