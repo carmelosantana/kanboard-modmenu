@@ -762,13 +762,87 @@ class ControllerFlowTest extends Base
     public function testShowAfterARecoveryRedirectRendersEvenIfAnotherJournalRecovers(): void
     {
         $manager = $this->interruptedChangeFixture();
+        $damaged = OperationJournal::defaultDir($this->container) . '/0123456789abcdef';
+        file_put_contents($damaged . '.json', '{');
         $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET'], ['recovered' => '1']);
 
         $this->controller($manager)->show();
 
         $this->assertSame([], $this->redirects);
         $this->assertCount(1, $this->bodies);
-        $this->assertContains('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes);
+        $this->assertSame('active', $manager->installedMap()['ShadcnTheme']['status']);
+        $this->assertStringContainsString('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes['failure']);
+        $this->assertFileExists($damaged . '.invalid');
+    }
+
+    /** @dataProvider mixedRecoveryCases */
+    #[\PHPUnit\Framework\Attributes\DataProvider('mixedRecoveryCases')]
+    public function testGetRedirectsWhenRecoveryChangesPluginsAndAnotherJournalCannotRecover(string $action, string $other): void
+    {
+        $manager = $this->interruptedChangeFixture();
+        $dir = OperationJournal::defaultDir($this->container);
+        $root = $this->migrationFixtureRoot;
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET']);
+        $this->container['modMenuDirectoryDownloader'] = new ArchiveDownloader(
+            static fn () => ['140.82.112.3'],
+            static function ($url, $address, $header, $write) {
+                $write(null, '[]');
+                return [200, null];
+            }
+        );
+        $controller = $this->controller($manager);
+        if ($other === 'damaged') {
+            $id = '0123456789abcdef';
+            file_put_contents($dir . '/' . $id . '.json', '{');
+
+            $controller->$action();
+
+            $this->assertFileExists($dir . '/' . $id . '.invalid');
+            $this->assertStringContainsString('A damaged ModMenu journal was set aside: ' . $id, $this->flashes['failure']);
+            $this->assertSame([], OperationJournal::pending($dir));
+        } else {
+            $before = OperationJournal::pending($dir);
+            OperationJournal::begin($dir, ['Foundation'], $root . '/active/' . OperationJournal::KEY_FILE);
+            $live = array_values(array_diff(OperationJournal::pending($dir), $before));
+            $holder = (new PluginManager($this->container))->setDirectories($root . '/active', $root . '/disabled');
+
+            $holder->withPluginLocks(['Foundation'], fn () => $controller->$action());
+
+            $this->assertSame($live, OperationJournal::pending($dir));
+        }
+
+        $this->assertSame('active', $manager->installedMap()['ShadcnTheme']['status']);
+        $this->assertStringContainsString('An interrupted ModMenu change was rolled back: ShadcnTheme.', implode(' ', $this->flashes));
+        $this->assertSame([], $this->bodies);
+        $this->assertCount(1, $this->redirects);
+        $this->assertStringContainsString('action=' . $action, $this->redirects[0]);
+        $this->assertStringContainsString('recovered=1', $this->redirects[0]);
+    }
+
+    public static function mixedRecoveryCases(): iterable
+    {
+        foreach (['show', 'directory'] as $action) {
+            foreach (['damaged', 'busy'] as $other) {
+                yield "$action with a $other journal" => [$action, $other];
+            }
+        }
+    }
+
+    public function testShowWithOnlyADamagedJournalRendersWithoutRedirect(): void
+    {
+        $manager = $this->interruptedChangeFixture();
+        $dir = OperationJournal::defaultDir($this->container);
+        [$id] = OperationJournal::pending($dir);
+        file_put_contents($dir . '/' . $id . '.json', '{');
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET']);
+
+        $this->controller($manager)->show();
+
+        $this->assertSame([], $this->redirects);
+        $this->assertCount(1, $this->bodies);
+        $this->assertSame('disabled', $manager->installedMap()['ShadcnTheme']['status']);
+        $this->assertContains('A damaged ModMenu journal was set aside: ' . $id, $this->flashes);
+        $this->assertFileExists($dir . '/' . $id . '.invalid');
     }
 
     public function testShowRendersWithoutRedirectWhenRecoveryFails(): void

@@ -983,7 +983,8 @@ class PluginManagerTest extends Base
 
         OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile())->record($step);
 
-        $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha.'], $this->manager->recoverInterrupted());
+        $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha.'], $this->manager->recoverInterrupted($recovery));
+        $this->assertSame($done && in_array($op, ['move', 'remove_copy', 'restore_previous'], true), $recovery['changed'] ?? null);
         $this->assertSame([], OperationJournal::pending($dir));
         $this->assertDirectoryDoesNotExist($this->disabled . '/Alpha');
         if ($op === 'move' || $op === 'restore_previous' || $op === 'finalize') {
@@ -1003,6 +1004,19 @@ class PluginManagerTest extends Base
             yield "$op applied" => [$op, true];
         }
         yield 'remove_copy activated before recording' => ['remove_copy', true, 'active'];
+    }
+
+    public function testRecoveryReportsFolderChangeWhenStepUsesDifferentCaseThanLock(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
+        OperationJournal::begin($dir, ['alpha'], $this->journalKeyFile())
+            ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
+
+        $this->manager->recoverInterrupted($recovery);
+
+        $this->assertDirectoryExists($this->active . '/Alpha');
+        $this->assertTrue($recovery['changed']);
     }
 
     private function journalKeyFile(): string
@@ -1140,7 +1154,7 @@ class PluginManagerTest extends Base
         [$id] = OperationJournal::pending($dir);
 
         $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted($recovery));
-        $this->assertSame(['status' => 'failed', 'plugins' => ['Alpha']], $recovery);
+        $this->assertSame(['status' => 'failed', 'plugins' => ['Alpha'], 'changed' => false], $recovery);
         $this->assertFileExists($dir . '/' . $id . '.invalid');
         $this->assertSame([], OperationJournal::pending($dir));
     }
@@ -1175,12 +1189,12 @@ class PluginManagerTest extends Base
         $holder = (new PluginManager($this->container))->setDirectories($this->active, $this->disabled);
         $holder->withPluginLocks(['Beta'], function () use ($dir, $before): void {
             $this->assertSame([], $this->manager->recoverInterrupted($recovery));
-            $this->assertSame(['status' => 'busy', 'plugins' => ['Alpha', 'Beta']], $recovery);
+            $this->assertSame(['status' => 'busy', 'plugins' => ['Alpha', 'Beta'], 'changed' => false], $recovery);
             $this->assertSame($before, OperationJournal::pending($dir));
             $this->assertDirectoryExists($this->disabled . '/Alpha');
         });
         $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted($recovery));
-        $this->assertSame(['status' => 'complete', 'plugins' => []], $recovery);
+        $this->assertSame(['status' => 'complete', 'plugins' => [], 'changed' => true], $recovery);
     }
 
     public function testConcurrentRecoveryRunsOnce(): void
@@ -1192,7 +1206,7 @@ class PluginManagerTest extends Base
         try {
             $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
             $this->assertSame([], $this->manager->recoverInterrupted($recovery));
-            $this->assertSame(['status' => 'busy', 'plugins' => ['Alpha', 'Beta']], $recovery);
+            $this->assertSame(['status' => 'busy', 'plugins' => ['Alpha', 'Beta'], 'changed' => false], $recovery);
             $this->assertSame($before, OperationJournal::pending($dir));
             $this->assertDirectoryExists($this->disabled . '/Alpha');
         } finally {
@@ -1201,12 +1215,21 @@ class PluginManagerTest extends Base
         $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted());
     }
 
-    public function testFailedUndoKeepsTheJournal(): void
+    /** @dataProvider failedUndoCases */
+    #[\PHPUnit\Framework\Attributes\DataProvider('failedUndoCases')]
+    public function testFailedUndoKeepsTheJournal(bool $moveFirst): void
     {
         $dir = $this->journalInterruptedMove();
         [$id] = OperationJournal::pending($dir);
-        OperationJournal::load($dir, $id, $this->journalKeyFile())
-            ->record(['op' => 'remove_copy', 'name' => 'Beta', 'role' => 'disabled', 'activated' => false]);
+        $journal = OperationJournal::load($dir, $id, $this->journalKeyFile());
+        $remove = ['op' => 'remove_copy', 'name' => 'Beta', 'role' => 'disabled', 'activated' => false];
+        if ($moveFirst) {
+            $move = $journal->steps()[0];
+            $journal->update(0, $remove);
+            $journal->record($move);
+        } else {
+            $journal->record($remove);
+        }
         $this->seedPlugin($this->disabled, 'Beta', '1.0.0');
         $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
             ->onlyMethods(['removeTree', 'quarantinePluginCopy'])->getMock();
@@ -1215,13 +1238,20 @@ class PluginManagerTest extends Base
         $manager->expects($this->once())->method('quarantinePluginCopy')->with($this->disabled . '/Beta')->willReturn(false);
 
         $this->assertSame(["Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: Alpha, Beta"], $manager->recoverInterrupted($recovery));
-        $this->assertSame(['status' => 'failed', 'plugins' => ['Alpha', 'Beta']], $recovery);
+        $this->assertSame(['status' => 'failed', 'plugins' => ['Alpha', 'Beta'], 'changed' => $moveFirst], $recovery);
+        $this->assertSame($moveFirst ? 'active' : 'disabled', $manager->installedMap()['Alpha']['status']);
         $this->assertSame([$id], OperationJournal::pending($dir));
         $this->assertDirectoryExists($this->disabled . '/Beta');
         $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted());
         $this->assertDirectoryExists($this->active . '/Alpha');
         $this->assertDirectoryDoesNotExist($this->disabled . '/Beta');
         $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public static function failedUndoCases(): iterable
+    {
+        yield 'fails before changing a plugin' => [false];
+        yield 'moves a plugin before failing' => [true];
     }
 
     public function testInvalidJournalIsReportedNotRun(): void
@@ -1304,7 +1334,7 @@ class PluginManagerTest extends Base
         $holder->withPluginLocks(['Alpha', 'Beta'], function () use ($id, $path, $snapshot, $invalid): void {
             unlink($this->active . '/.modmenu-journal-open-' . $id . '.php');
             $this->assertSame([], $this->manager->recoverInterrupted($recovery));
-            $this->assertSame(['status' => 'busy', 'plugins' => ['Alpha', 'Beta']], $recovery);
+            $this->assertSame(['status' => 'busy', 'plugins' => ['Alpha', 'Beta'], 'changed' => false], $recovery);
             $this->assertSame($snapshot, file_get_contents($path));
             $this->assertFileDoesNotExist($invalid);
         });
@@ -1338,7 +1368,7 @@ class PluginManagerTest extends Base
         })->setDirectories($this->active, $this->disabled);
 
         $this->assertSame([], $manager->recoverInterrupted($recovery));
-        $this->assertSame(['status' => 'complete', 'plugins' => []], $recovery);
+        $this->assertSame(['status' => 'complete', 'plugins' => [], 'changed' => false], $recovery);
         $this->assertSame([], OperationJournal::pending($dir));
         $this->assertFileDoesNotExist($dir . '/' . $id . '.invalid');
         $this->assertSame('disabled', $manager->installedMap()['Alpha']['status']);
@@ -1536,7 +1566,8 @@ class PluginManagerTest extends Base
         $journal->record(['op' => 'finalize', 'name' => 'Beta', 'version' => '3.0.0']);
         $journal->record(['op' => 'commit']);
 
-        $this->assertSame(['An interrupted ModMenu change was finished: Alpha, Beta.'], $this->manager->recoverInterrupted());
+        $this->assertSame(['An interrupted ModMenu change was finished: Alpha, Beta.'], $this->manager->recoverInterrupted($recovery));
+        $this->assertSame(['status' => 'complete', 'plugins' => [], 'changed' => true], $recovery);
         $this->assertDirectoryDoesNotExist($this->active . '/.modmenu-previous-Alpha');
         $this->assertSame(['Alpha' => '2.0.0', 'Beta' => '3.0.0'], array_map(
             static fn (array $plugin): string => $plugin['version'],

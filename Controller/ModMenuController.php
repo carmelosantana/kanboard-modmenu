@@ -44,6 +44,7 @@ class ModMenuController extends BaseController
     private function recoverAndFlash(PluginManager $manager, bool $beforeChange = false): bool
     {
         $messages = $manager->recoverInterrupted($recovery);
+        $this->recoveryChanged = $recovery['changed'] ?? false;
         $blocked = $beforeChange ? PluginManager::recoveryBlockMessage($recovery) : '';
         if ($blocked !== '') {
             $messages[] = $blocked;
@@ -56,13 +57,12 @@ class ModMenuController extends BaseController
             $this->recoveryNotice = trim($success . ' ' . $failure . ' ' . implode(' ', $messages));
             $this->recoveryFailed = $blocked !== '' || ($recovery['status'] ?? null) === 'failed' || $failure !== '';
             $this->flashResult('', false);
-            $this->recoveryChanged = ($recovery['status'] ?? 'complete') === 'complete';
         }
         return $blocked === '';
     }
 
     /**
-     * This request booted with the plugin set a finished recovery just changed (a moved theme leaves its
+     * This request booted with the plugin set recovery just changed (a moved theme leaves its
      * layout missing), so send the browser back once; the next request renders the page and the flash.
      */
     private function redirectAfterRecovery(string $action): bool

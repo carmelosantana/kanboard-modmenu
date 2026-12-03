@@ -395,12 +395,12 @@ class PluginManager extends Base
     }
 
     /**
-     * @param array{status: 'complete'|'busy'|'failed', plugins: list<string>}|null $recovery
+     * @param array{status: 'complete'|'busy'|'failed', plugins: list<string>, changed: bool}|null $recovery
      * @return list<string> Recovery notices for the current request.
      */
     public function recoverInterrupted(?array &$recovery = null): array
     {
-        $recovery = ['status' => 'complete', 'plugins' => []];
+        $recovery = ['status' => 'complete', 'plugins' => [], 'changed' => false];
         $messages = [];
         $pending = [];
         $dir = OperationJournal::defaultDir($this->container);
@@ -510,29 +510,41 @@ class PluginManager extends Base
             }
 
             return $this->withPluginLocks($plugins, function () use ($dir, $id, $plugins, $names, $keys, &$committed, &$recovery): ?string {
+                $before = null;
                 try {
                     // A missing marker can mean the writer is still closing the journal.
                     $journal = OperationJournal::load($dir, $id, $this->journalKeyFile());
                     if ($journal->locks !== $plugins) {
                         throw new JournalDamaged();
                     }
-                    foreach ($journal->steps() as $step) {
+                    $steps = $journal->steps();
+                    foreach ($steps as $step) {
                         if (isset($step['name']) && ! in_array(PluginName::key($step['name']), $keys, true)) {
                             throw new JournalDamaged();
                         }
                     }
 
+                    // The steps carry the actual folder spelling, which can differ from the lock names.
+                    if (! $recovery['changed']) {
+                        $stepNames = array_unique(array_column($steps, 'name'));
+                        $before = $this->recoveryFolderState($stepNames);
+                    }
                     $committed = $journal->isCommitted();
                     if ($committed) {
                         $this->finalizeMigration($journal);
                     } else {
-                        foreach (array_reverse($journal->steps()) as $step) {
+                        foreach (array_reverse($steps) as $step) {
                             $this->undoStep($step);
                         }
                     }
                     $journal->close();
                 } catch (JournalDamaged) {
                     return $this->quarantineDamagedJournal($dir, $id, $plugins, $recovery);
+                } finally {
+                    // Compare under the plugin locks even when a later undo fails.
+                    if ($before !== null && $before !== $this->recoveryFolderState($stepNames)) {
+                        $recovery['changed'] = true;
+                    }
                 }
 
                 return $committed
@@ -551,6 +563,22 @@ class PluginManager extends Base
             }
             return e("Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: %s", $names);
         }
+    }
+
+    private function recoveryFolderState(array $plugins): array
+    {
+        $active = $this->activeDir();
+        $disabled = $this->disabledDir();
+        $swap = new PluginSwap($active);
+        $folders = [];
+        foreach ($plugins as $name) {
+            foreach ([$active . '/' . $name, $disabled . '/' . $name, $swap->previousDir($name)] as $path) {
+                clearstatcache(true, $path);
+                $stat = @lstat($path);
+                $folders[] = $stat === false ? null : [$stat['dev'], $stat['ino']];
+            }
+        }
+        return $folders;
     }
 
     private function quarantineDamagedJournal(string $dir, string $id, array $plugins, array &$recovery): ?string
