@@ -13,6 +13,7 @@ use Kanboard\Plugin\ModMenu\Model\PluginArchive;
 use Kanboard\Plugin\ModMenu\Model\PluginManager;
 use Kanboard\Plugin\ModMenu\Model\PluginSwap;
 use Kanboard\Plugin\ModMenu\Model\PrivateState;
+use Kanboard\Plugin\ModMenu\Model\SecureFile;
 use Kanboard\Plugin\ModMenu\Model\SourceRepository;
 use Kanboard\Plugin\ModMenu\Test\Fixtures\OperationJournal as OperationJournalV3;
 use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
@@ -3731,6 +3732,27 @@ class PluginManagerTest extends Base
             $this->assertSame(0600, fileperms($path) & 0777);
             $this->assertSame(0700, fileperms(dirname($path)) & 0777);
         });
+    }
+
+    public function testReopeningExistingLockIsWritableAndPreservesContents(): void
+    {
+        $path = $this->root . '/test.lock';
+        $failed = static fn () => new RuntimeException('Could not open test lock.');
+        $handle = SecureFile::openLockFile($path, $failed, $failed);
+        try {
+            $this->assertSame(1, fwrite($handle, 'x'));
+        } finally {
+            fclose($handle);
+        }
+
+        $handle = SecureFile::openLockFile($path, $failed, $failed);
+        try {
+            $this->assertMatchesRegularExpression('/[+wcxa]/', stream_get_meta_data($handle)['mode']);
+            $this->assertTrue(flock($handle, LOCK_EX | LOCK_NB));
+            $this->assertSame('x', file_get_contents($path));
+        } finally {
+            fclose($handle);
+        }
     }
 
     public function testLockIgnoresDataDirLockFiles(): void

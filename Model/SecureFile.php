@@ -85,7 +85,7 @@ final class SecureFile
             throw $failed();
         }
 
-        $handle = @fopen($path, 'r');
+        $handle = @fopen($path, 'r+');
 
         if ($handle === false || ! self::sameFile($handle, $stat)) {
             if ($handle !== false) {
