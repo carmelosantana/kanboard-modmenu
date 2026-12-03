@@ -1607,6 +1607,34 @@ class ControllerFlowTest extends Base
 
     // ── catalog-driven install and update ──────────────────────────────────
 
+    public function testFailedInstallFlashesTheRequirementsRollbackAndItsCause(): void
+    {
+        $manager = $this->migrationFixture();
+        $root = $this->migrationFixtureRoot;
+        $this->container['modMenuPrivateStateDir'] = $root . '/state';
+        mkdir($root . '/disabled/Foundation', 0755, true);
+        file_put_contents($root . '/disabled/Foundation/Plugin.php', '<?php');
+        file_put_contents($root . '/disabled/Foundation/plugin.json', '{"version":"1.0.0"}');
+        $url = 'https://x/target.zip';
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $downloader->expects($this->once())->method('download')->with($url)
+            ->willThrowException(new ModMenuException('Target download failed.'));
+        $manager->setArchiveDownloader($downloader);
+        $catalog = ['Target' => [
+            'download' => $url,
+            'sha256' => str_repeat('0', 64),
+            'requires' => [['plugin' => 'Foundation']],
+        ]];
+        $this->post(['name' => 'Target', 'action' => 'install']);
+
+        $this->controller($manager, $catalog)->resolve();
+
+        $this->assertSame([
+            'failure' => "Couldn't install Target. The requirements it added were turned off again. Target download failed.",
+        ], $this->flashes);
+        $this->assertSame('disabled', $manager->installedMap()['Foundation']['status']);
+    }
+
     /** @dataProvider catalogDownloadActions */
     public function testCatalogDownloadActionsRefuseMismatchedChecksums(string $action, bool $dependency, bool $installed)
     {
@@ -1640,7 +1668,11 @@ class ControllerFlowTest extends Base
 
         $this->controller($manager, $catalog)->$action();
 
-        $this->assertSame('The downloaded archive does not match the checksum in the directory. Nothing was installed.', $this->flashes['failure'] ?? null);
+        $cause = 'The downloaded archive does not match the checksum in the directory. Nothing was installed.';
+        $expected = $dependency
+            ? "Couldn't install Target. The requirements it added were turned off again. " . $cause
+            : $cause;
+        $this->assertSame($expected, $this->flashes['failure'] ?? null);
         $this->assertSame($before, $manager->installedMap());
         $this->assertFileDoesNotExist($path);
     }

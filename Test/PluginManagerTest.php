@@ -1824,11 +1824,137 @@ class PluginManagerTest extends Base
             $this->manager->resolveConflictsAndActivate('Harbor', 'install', $url, [], ['Rival']);
             $this->fail('Expected the failed download to abort conflict resolution.');
         } catch (ModMenuException $e) {
-            $this->assertSame('Unable to download the plugin archive.', $e->getMessage());
+            $this->assertSame(
+                "Couldn't install Harbor. The requirements it added were turned off again. Unable to download the plugin archive.",
+                $e->getMessage()
+            );
         }
 
         $this->assertSame('active', array_column($this->manager->listInstalled(), 'status', 'name')['Rival']);
         $this->assertDirectoryDoesNotExist("{$this->active}/Harbor");
+    }
+
+    private function installWithRequirements(): array
+    {
+        $alphaUrl = 'https://x/alpha.zip';
+        $targetUrl = 'https://x/target.zip';
+        $alpha = $this->makeZip('Alpha', '2.0.0');
+        $this->seedPlugin($this->disabled, 'Beta', '1.0.0');
+        $this->stubDownloads([$alphaUrl => $alpha]);
+        $this->manager->setCatalog([
+            'Alpha' => ['name' => 'Alpha', 'download' => $alphaUrl, 'sha256' => hash_file('sha256', $alpha)],
+            'Target' => ['name' => 'Target', 'download' => $targetUrl, 'sha256' => str_repeat('0', 64)],
+        ]);
+
+        return [$targetUrl, [
+            ['plugin' => 'Alpha', 'action' => 'install', 'download' => $alphaUrl],
+            ['plugin' => 'Beta', 'action' => 'enable'],
+        ], $alpha];
+    }
+
+    public function testFailedInstallDisablesTheRequirementsItInstalled(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        [$url, $plan] = $this->installWithRequirements();
+
+        try {
+            $this->manager->resolveAndActivate('Target', 'install', $url, $plan);
+            $this->fail('Expected the target download to fail.');
+        } catch (ModMenuException $e) {
+            $this->assertStringContainsString('Unable to download the plugin archive.', $e->getMessage());
+        }
+
+        $this->assertDirectoryDoesNotExist($this->active . '/Alpha');
+        $this->assertDirectoryDoesNotExist($this->active . '/Beta');
+        $this->assertFileExists($this->disabled . '/Alpha/Plugin.php');
+        $this->assertFileExists($this->disabled . '/Beta/Plugin.php');
+        $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public function testFailedInstallKeepsUpdatedRequirements(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        [$url, $plan] = $this->installWithRequirements();
+        $this->seedNamespaced('Alpha', '1.0.0');
+        $plan[0]['action'] = 'update';
+
+        try {
+            $this->manager->resolveAndActivate('Target', 'install', $url, $plan);
+            $this->fail('Expected the target download to fail.');
+        } catch (ModMenuException $e) {
+            $this->assertStringContainsString('Unable to download the plugin archive.', $e->getMessage());
+        }
+
+        $installed = $this->manager->installedMap();
+        $this->assertSame('2.0.0', $installed['Alpha']['version']);
+        $this->assertSame('active', $installed['Alpha']['status']);
+        $this->assertSame('disabled', $installed['Beta']['status']);
+        $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public function testFailedConflictInstallReenablesConflictsAndDisablesRequirements(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        [$url, $plan] = $this->installWithRequirements();
+        $this->seedPlugin($this->active, 'Rival', '1.0.0');
+        $this->seedPlugin($this->active, 'OtherRival', '1.0.0');
+
+        try {
+            $this->manager->resolveConflictsAndActivate('Target', 'install', $url, $plan, ['Rival', 'OtherRival']);
+            $this->fail('Expected the target download to fail.');
+        } catch (ModMenuException $e) {
+            $this->assertStringContainsString('Unable to download the plugin archive.', $e->getMessage());
+        }
+
+        $this->assertSame(
+            ['Alpha' => 'disabled', 'Beta' => 'disabled', 'OtherRival' => 'active', 'Rival' => 'active'],
+            array_column($this->manager->listInstalled(), 'status', 'name')
+        );
+        $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public function testInterruptedInstallIsRecovered(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        [$url, $plan, $alpha] = $this->installWithRequirements();
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $journalPath = null;
+        $snapshot = null;
+        $downloader->method('download')->willReturnCallback(function (string $download) use ($url, $alpha, $dir, &$journalPath, &$snapshot): string {
+            if ($download !== $url) {
+                return $alpha;
+            }
+
+            $ids = OperationJournal::pending($dir);
+            if ($ids !== []) {
+                $journalPath = $dir . '/' . $ids[0] . '.json';
+                $snapshot = file_get_contents($journalPath);
+            }
+            throw new ModMenuException('Target download interrupted.');
+        });
+        $this->manager->setArchiveDownloader($downloader);
+
+        try {
+            $this->manager->resolveAndActivate('Target', 'install', $url, $plan);
+            $this->fail('Expected the target download to fail.');
+        } catch (ModMenuException $e) {
+            $this->assertStringContainsString('Target download interrupted.', $e->getMessage());
+        }
+
+        $this->assertIsString($snapshot, 'The install must publish an undo journal before downloading the target.');
+        // Replay the captured journal against the folders as they were when the worker stopped.
+        $this->manager->enable('Alpha');
+        $this->manager->enable('Beta');
+        $this->seedNamespaced('Target', '1.0.0');
+        file_put_contents($journalPath, $snapshot);
+        chmod($journalPath, 0600);
+
+        $this->assertSame(['An interrupted ModMenu change was rolled back: Target, Alpha, Beta.'], $this->manager->recoverInterrupted());
+        $this->assertSame(
+            ['Alpha' => 'disabled', 'Beta' => 'disabled', 'Target' => 'disabled'],
+            array_column($this->manager->listInstalled(), 'status', 'name')
+        );
+        $this->assertSame([], OperationJournal::pending($dir));
     }
 
     public function testConflictInstallPreflightFailureDoesNotDisableAConflict()

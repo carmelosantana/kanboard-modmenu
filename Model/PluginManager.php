@@ -318,11 +318,7 @@ class PluginManager extends Base
 
         $this->catalog = $catalog;
         $before = $this->installedMap();
-        $lockNames = [];
-        foreach ([$old, $successor, ...self::planPlugins($check['plan'])] as $name) {
-            $lockNames[PluginName::key($name)] ??= $name;
-        }
-        $journal = OperationJournal::begin(OperationJournal::defaultDir($this->container), array_values($lockNames));
+        $journal = $this->beginJournal([$old, $successor, ...self::planPlugins($check['plan'])]);
         try {
             $disabled = $this->disabledDir();
             if (! is_dir($disabled)) {
@@ -544,6 +540,16 @@ class PluginManager extends Base
     {
         $journal->record($step);
         $this->journalRecorded($step);
+    }
+
+    private function beginJournal(array $names): OperationJournal
+    {
+        $lockNames = [];
+        foreach ($names as $name) {
+            $lockNames[PluginName::key($name)] ??= $name;
+        }
+
+        return OperationJournal::begin(OperationJournal::defaultDir($this->container), array_values($lockNames));
     }
 
     /** Test seam after an undo record is durable and before changing the plugin folders. */
@@ -1683,12 +1689,7 @@ class PluginManager extends Base
         }
         $this->withPluginLocks(array_merge([$name], self::planPlugins($plan)), fn () => $this->guard()->underCatalog(function (array $doc) use ($name, $action, $target, $plan): void {
             $this->assertPlanSources($plan, $this->dependencySource($name, $doc), $doc);
-            $this->resolveDependencies($plan);
-            if ($action === 'install') {
-                $this->installFromUrl($target, $name);
-            } else {
-                $this->enable($name);
-            }
+            $this->runActivation($name, $action, $target, $plan);
         }));
     }
 
@@ -1731,29 +1732,74 @@ class PluginManager extends Base
                 }
             }
 
-            $disabled = [];
-            try {
-                foreach ($conflicts as $other) {
-                    $this->disable($other);
-                    $disabled[] = $other;
-                }
-                $this->resolveDependencies($plan);
-                if ($action === 'install') {
-                    $this->installFromUrl($target, $name);
-                } else {
-                    $this->enable($name);
-                }
-            } catch (\Throwable $e) {
-                foreach (array_reverse($disabled) as $other) {
-                    try {
-                        $this->enable($other);
-                    } catch (\Throwable $ignored) {
-                    }
-                }
-                throw $e;
-            }
+            $this->runActivation($name, $action, $target, $plan, $conflicts);
             return $conflicts;
         }));
+    }
+
+    /** Run a confirmed activation while holding the target, requirement and conflict locks. */
+    private function runActivation(string $name, string $action, string $target, array $plan, array $conflicts = []): void
+    {
+        foreach ($plan as $step) {
+            if (in_array($step['action'] ?? '', ['install', 'update'], true)) {
+                $this->assertListedAs((string) $step['plugin']);
+            }
+        }
+
+        $journal = $this->beginJournal([$name, ...self::planPlugins($plan), ...$conflicts]);
+        try {
+            foreach ($conflicts as $other) {
+                $this->recordStep($journal, ['op' => 'move', 'name' => $other, 'from' => 'disabled', 'to' => 'active']);
+                $this->disable($other);
+            }
+            $this->resolveDependencies($plan, $journal, keepInstalled: true);
+            // Recovery may run after the target is published but before the commit is durable.
+            $this->recordActivationUndo($journal, $name);
+            if ($action === 'install') {
+                $this->installFromUrl($target, $name);
+            } else {
+                $this->enable($name);
+            }
+            $journal->record(['op' => 'commit']);
+        } catch (\Throwable $cause) {
+            $errors = [$cause instanceof ModMenuException ? $cause->getMessage() : htmlspecialchars($cause->getMessage())];
+            $rolledBack = false;
+            try {
+                foreach (array_reverse($journal->steps()) as $step) {
+                    $this->undoStep($step);
+                }
+                $rolledBack = true;
+                $journal->close();
+            } catch (\Throwable $rollbackError) {
+                $errors[] = $rollbackError instanceof ModMenuException ? $rollbackError->getMessage() : htmlspecialchars($rollbackError->getMessage());
+            }
+
+            if ($action !== 'install' && count($errors) === 1) {
+                throw $cause;
+            }
+            $message = match (true) {
+                ! $rolledBack => e("Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: %s", htmlspecialchars($name)),
+                $action === 'install' => e("Couldn't install %s. The requirements it added were turned off again.", htmlspecialchars($name)),
+                default => '',
+            };
+            throw new ModMenuException(trim($message . ' ' . implode(' ', $errors)), 0, $cause);
+        }
+
+        try {
+            $journal->close();
+        } catch (ModMenuException) {
+            // Recovery can close the committed journal on the next visit or change.
+        }
+    }
+
+    private function recordActivationUndo(OperationJournal $journal, string $name): void
+    {
+        $path = $this->activeDir() . '/' . $name;
+        clearstatcache(true, $path);
+        // A stale install or enable plan may already have an active copy.
+        if (@lstat($path) === false) {
+            $this->recordStep($journal, ['op' => 'move', 'name' => $name, 'from' => 'active', 'to' => 'disabled']);
+        }
     }
 
     /**
@@ -1959,7 +2005,8 @@ class PluginManager extends Base
         }));
     }
 
-    public function resolveDependencies(array $plan, ?OperationJournal $journal = null): void
+    /** A failed activation keeps new copies disabled and keeps updates in place. */
+    public function resolveDependencies(array $plan, ?OperationJournal $journal = null, bool $keepInstalled = false): void
     {
         foreach ($plan as $step) {
             if (($step['action'] ?? '') === 'unresolvable') {
@@ -1968,22 +2015,31 @@ class PluginManager extends Base
         }
         foreach ($plan as $step) {
             $name = $step['plugin'];
+            if ($journal !== null && $keepInstalled && in_array($step['action'], ['install', 'enable'], true)) {
+                $this->recordActivationUndo($journal, $name);
+            }
             switch ($step['action']) {
                 case 'install':
-                    if ($journal === null) {
+                    if ($journal === null || $keepInstalled) {
                         $this->installFromUrl((string) $step['download'], $name);
                         break;
                     }
                     $this->installForMigration((string) $step['download'], $name, $journal, true);
                     break;
                 case 'enable':
-                    if ($journal !== null) {
+                    if ($journal !== null && ! $keepInstalled) {
                         $this->recordStep($journal, ['op' => 'move', 'name' => $name, 'from' => 'active', 'to' => 'disabled']);
                     }
                     $this->enable($name);
                     break;
                 case 'update':
-                    if ($journal === null) {
+                    if ($journal !== null && $keepInstalled) {
+                        clearstatcache(true);
+                        if (! is_dir($this->activeDir() . '/' . $name) && ! is_dir($this->disabledDir() . '/' . $name)) {
+                            throw new ModMenuException(t('The dependency plan changed; try again.'));
+                        }
+                    }
+                    if ($journal === null || $keepInstalled) {
                         $this->installFromUrl((string) $step['download'], $name);
                     } else {
                         $this->downloadAndInstall((string) $step['download'], $name, false, $journal);
