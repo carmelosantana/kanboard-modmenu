@@ -9,24 +9,31 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Security and reliability
 
-- Keep signed operation journals and plugin and recovery locks in `plugins/.modmenu-state/`. A writer with access only to `DATA_DIR` can no longer delete or rewind a new journal or split a plugin lock. Pending 1.10 journals are imported once (Kanboard #7844).
+- Keep signed recovery journals and locks in `plugins/.modmenu-state/`. This keeps someone who can write only to Kanboard's data folder from deleting or replacing a new journal or bypassing a plugin lock (Kanboard #7844).
 - Check for pending journals under the plugin lock before any change. Recovery leaves overlapping journals pending and can still recover healthy journals alongside damaged ones (Kanboard #7847).
 - Report recovery outcomes per journal. Blocked rollback, pending cleanup, damaged journals that cannot be set aside and unsafe recovery paths now identify what needs attention. “Try again in a moment” remains the message for lock contention (Kanboard #7842).
 - If a file or symlink obstructs a restore, keep the source and name the path to move aside (Kanboard #7845).
-- Reload Installed and Browse when the current request's recovery changes the active plugins, up to three redirects. Report leftover copies separately (Kanboard #7843).
+- Reload Installed and Browse when the current request's recovery changes the active plugins, up to three redirects. Show cleanup notices as warnings using failure styling while allowing unrelated plugin changes (Kanboard #7843).
 - Retry cleanup of previous copies after committed dependency updates and clean up parking folders recorded during cross-filesystem undo. Use a content fingerprint to verify the published copy before removing its predecessor, so committed cleanup can finish and Migrate works with archives that have no manifest version (Kanboard #7841, #7848).
 - Run the ownership tests as root in a dedicated ModMenu CI job that fails if any ownership case is skipped (Kanboard #7846).
 
-The recovery notices replace these 1.10 strings:
+Recovery and rollback messages changed from 1.10.0:
 
 - `Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: %s`
 - `An interrupted ModMenu change finished. ModMenu will retry cleanup on the next visit or change: %s`
 - `ModMenu could not set aside a damaged operation journal: %s`
+- `Couldn't fully roll back the migration from %s to %s.` now includes the journal ID and directs administrators to Installed to retry.
+- `Couldn't install %s, and turning its requirements off again failed. ModMenu will try again on the next change: %s`
+- `Couldn't enable %s, and rolling back the change failed. ModMenu will try again on the next change: %s`
+- `The migration finished. ModMenu will retry cleanup on the next visit or change.`
 
 ### Known limits
 
-- The recovery boundary requires Kanboard's database to be outside `DATA_DIR`, such as MySQL, MariaDB or PostgreSQL. With the default SQLite file in `DATA_DIR`, a writer there can grant themselves administrator access and install plugins through ModMenu.
-- R1. Rolling back an interrupted Disable or Migrate can reactivate a copy that sat in the data folder without a new administrator action. Checking those copies before reactivation is tracked in Idea ticket Kanboard #7856.
+- Protection from someone who can write to Kanboard's data folder requires an external database such as MySQL, MariaDB or PostgreSQL. With the default SQLite file in the data folder, that person can grant themselves administrator access and install plugins through ModMenu.
+- Rolling back an interrupted Disable or Migrate can reactivate a plugin copy that sat in the data folder, where someone with write access could have changed it. Checking those copies before reactivating them is tracked in Idea ticket Kanboard #7856.
+- A 1.10 request still running during the self-update can overlap a 1.11 request because it uses the old locks in the data folder.
+- ModMenu imports pending 1.10 journals once under 1.10's rules. Until the import, someone with write access to the data folder can still delete a journal or restore an earlier signed record of the same open change.
+- Replacing the plugins folder without keeping `plugins/.modmenu-state` loses pending journals. This can happen during a container upgrade. In 1.10 the journals stayed in the data folder and ModMenu set them aside with a notice.
 
 ---
 

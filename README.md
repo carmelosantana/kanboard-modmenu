@@ -168,27 +168,39 @@ folder name in search to show its card and install it.
 
 ## Recovering interrupted changes
 
-ModMenu saves recovery records to disk before changing plugins during a migration
-or an activation that resolves requirements or conflicts. After an interruption, open
-**Installed** or **Browse**, or make another ModMenu change to trigger recovery.
+A journal is ModMenu's record of an in-progress change. ModMenu uses it to
+finish or undo the change after a crash. Open **Installed** or **Browse**, or
+make another ModMenu change to trigger recovery.
 
-ModMenu keeps one signed journal per interrupted or in-progress operation in
-`plugins/.modmenu-state/journal/`. Plugin locks live in
+The journal ID in a notice identifies `.modmenu-state/journal/<id>.php` in
+the plugins folder. Plugin locks live in
 `plugins/.modmenu-state/locks/` and the recovery lock is
 `plugins/.modmenu-state/recover.lock`. ModMenu signs journals with
-`plugins/.modmenu-journal-key.php`. Keep the state folder and signing key in place
-when replacing or upgrading the plugins volume so pending changes can be recovered.
+`plugins/.modmenu-journal-key.php`. Keep the state folder and signing key when
+replacing or upgrading the plugins volume. If the state folder is lost, so are
+the pending journals.
+
+`DATA_DIR` is Kanboard's data folder (usually `data/`). When ModMenu sets
+aside a damaged journal, it renames the file so recovery skips it and an
+administrator can inspect it. A set-aside 1.10 journal is
+`data/modmenu/journal/<id>.invalid`. A set-aside 1.11 journal is
+`plugins/.modmenu-state/journal/<id>.invalid.php`.
 
 | What ModMenu reports | What to do |
 | --- | --- |
-| A change was rolled back or finished | Recovery is complete for that change. Installed and Browse reload if recovery changed the active plugins. After three redirects, follow the notice to reload manually. |
+| An interrupted change was rolled back or finished | Recovery is complete for that change. Installed and Browse reload if this request's recovery changed the active plugins. |
+| ModMenu changed plugins again while repairing. Reload this page. | After three automatic redirects, reload the page yourself. |
 | ModMenu is still repairing an interrupted change | Another request holds a recovery or plugin lock. Wait a moment and try again. |
-| ModMenu couldn't finish rolling back a change | Plugin changes are blocked. The message names the affected plugins, journal ID and error. If a path is in the way, move the obstruction aside, then open Installed to retry. If journals overlap, the message lists the other IDs and recovery leaves both pending. |
-| A change finished, but ModMenu couldn't remove an old copy | The affected plugins stay blocked while ModMenu retries cleanup on each visit. You can still change other plugins. If the notice asks you to delete a previous copy, first verify that the active copy is correct, then delete the named copy and open Installed. |
-| A damaged journal was set aside | Recovery reports its ID. Current journals are quarantined as `plugins/.modmenu-state/journal/<id>.invalid.php` for inspection. |
+| ModMenu couldn't finish rolling back an interrupted change | Plugin changes are blocked. The notice names the affected plugins, journal ID and error. Move any obstruction the notice identifies, then open **Installed** to retry. |
+| Journals touch the same plugins | ModMenu leaves both changes pending and lists the journal IDs and file paths. Check the affected plugins, then move one of the listed files out of the plugins folder (keep a copy). Open **Installed** to retry the other journal. |
+| An interrupted change finished, but ModMenu couldn't remove an old copy | ModMenu displays a warning with failure styling and retries cleanup on each visit. Other plugins can still be changed. If the notice asks you to delete a previous copy, verify that the active copy is correct, then delete the named copy and reload. |
+| The migration finished, but ModMenu couldn't remove an old copy | The migration result gives the journal ID. ModMenu retries cleanup on each visit and you can still change other plugins. |
+| A damaged ModMenu journal was set aside | Use the ID to find the renamed file for inspection. |
 | ModMenu couldn't set aside a damaged journal | Plugin changes are blocked. Move the file named in the notice out of the plugins or data folder, as directed, then reload. |
-| ModMenu couldn't use a recovery path | Plugin changes are blocked. Check that the web server user owns the named path and that its permissions are private, then reload. |
-| ModMenu couldn't fully remove a leftover copy | The notice identifies the hidden copy that is safe to delete. |
+| ModMenu couldn't use a path in the plugins or data folder | This can include the folder that holds the plugin locks. Check that the web server user owns the named path and that its permissions are private, then reload. |
+| ModMenu couldn't import an interrupted 1.10 change | Fix the problem identified in the notice. The journal stays in the data folder and ModMenu retries the import on each visit. |
+| ModMenu couldn't fully remove a leftover copy | The warning uses failure styling and names the hidden copy that is safe to delete. Follow any accompanying rollback instructions to complete the repair. |
+| A migration, install or enable failed and ModMenu couldn't roll it back | Follow the journal notice and open **Installed** to retry the repair. |
 
 ModMenu checks for pending journals after taking a plugin lock. If it says a
 plugin has an interrupted change that must be repaired first, open **Installed**
@@ -202,15 +214,14 @@ database such as MySQL, MariaDB or PostgreSQL. With the default SQLite database
 inside `DATA_DIR`, someone who can write there can grant themselves administrator
 access and install plugins through ModMenu.
 
-- **R1.** Disabled copies are kept in `DATA_DIR/modmenu_disabled` and can be
-  modified by anyone with write access there. Rolling back an interrupted Disable
-  or Migrate can reactivate such a copy without a new administrator action
-  (Kanboard #7856).
-- **R2.** A 1.10 request still running during ModMenu's self-update uses the old
-  locks in `DATA_DIR`. It can overlap a 1.11 request using the new locks.
-- **R3.** On upgrade, ModMenu imports a pending 1.10 journal once under the 1.10
-  rules. Until it is imported, someone with write access to `DATA_DIR` can still
-  remove it or put back an earlier signed snapshot of that open operation.
+- Anyone who can write to `data/modmenu_disabled/` can modify disabled copies.
+  Rolling back an interrupted Disable or Migrate can reactivate one of those
+  copies without a new administrator action.
+- A 1.10 request still running during ModMenu's self-update uses the old locks
+  in the data folder. It can overlap a 1.11 request using the new locks.
+- On upgrade, ModMenu imports pending 1.10 journals once under 1.10's rules.
+  Until a journal is imported, someone who can write to the data folder can
+  delete it or restore an earlier signed record of the same open change.
 
 The catalog lock and private state still live in `DATA_DIR`. Write access there
 can also disrupt ModMenu by damaging private state, deleting disabled copies or
