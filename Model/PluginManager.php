@@ -403,11 +403,13 @@ class PluginManager extends Base
         $recovery = ['status' => 'complete', 'plugins' => [], 'changed' => false];
         $messages = [];
         $pending = [];
-        $dir = OperationJournal::defaultDir($this->container);
+        $keyFile = $this->journalKeyFile();
+        $dir = OperationJournal::journalDir($keyFile);
         $damaged = static fn () => new JournalDamaged();
         $lockFailed = static fn () => new ModMenuException(t('ModMenu could not lock its operation journal for recovery.'));
         try {
-            if (SecureFile::inspect($dir, true, $damaged) === null) {
+            if (SecureFile::inspect(OperationJournal::stateDir($keyFile), true, $damaged) === null
+                || SecureFile::inspect($dir, true, $damaged) === null) {
                 return [];
             }
             $pending = OperationJournal::pending($dir);
@@ -433,7 +435,6 @@ class PluginManager extends Base
                     }
                 }
                 $this->removeStaleJournalTemps($dir);
-                OperationJournal::removeStaleMarkers($dir, $this->journalKeyFile());
                 $remaining = OperationJournal::pending($dir);
                 if ($remaining !== [] && ($recovery['status'] === 'complete' || array_diff($remaining, $pending) !== [])) {
                     self::blockRecovery($recovery, 'failed', $this->pendingRecoveryPlugins($dir, $remaining));
@@ -472,7 +473,7 @@ class PluginManager extends Base
         $plugins = [];
         foreach ($ids as $id) {
             try {
-                array_push($plugins, ...OperationJournal::recoveryLocks($dir, $id, $this->journalKeyFile()));
+                array_push($plugins, ...OperationJournal::load($dir, $id, $this->journalKeyFile())->locks);
             } catch (JournalDamaged) {
                 // A journal may be invalid or may have closed since the scan.
             }
@@ -495,7 +496,7 @@ class PluginManager extends Base
     private function recoverJournal(string $dir, string $id, array &$recovery): ?string
     {
         try {
-            $plugins = OperationJournal::recoveryLocks($dir, $id, $this->journalKeyFile());
+            $plugins = OperationJournal::load($dir, $id, $this->journalKeyFile())->locks;
         } catch (JournalDamaged) {
             return $this->quarantineDamagedJournal($dir, $id, [], $recovery);
         }
@@ -512,7 +513,7 @@ class PluginManager extends Base
             return $this->withPluginLocks($plugins, function () use ($dir, $id, $plugins, $names, $keys, &$committed, &$recovery): ?string {
                 $before = null;
                 try {
-                    // A missing marker can mean the writer is still closing the journal.
+                    // Reload under the plugin locks. The writer may have updated or closed the journal.
                     $journal = OperationJournal::load($dir, $id, $this->journalKeyFile());
                     if ($journal->locks !== $plugins) {
                         throw new JournalDamaged();
@@ -583,7 +584,7 @@ class PluginManager extends Base
 
     private function quarantineDamagedJournal(string $dir, string $id, array $plugins, array &$recovery): ?string
     {
-        $path = $dir . '/' . $id . '.json';
+        $path = $dir . '/' . $id . '.php';
         SecureFile::inspect($dir, true, static fn () => new JournalDamaged());
         clearstatcache(true, $path);
         if (@lstat($path) === false) {
@@ -591,7 +592,7 @@ class PluginManager extends Base
         }
 
         self::blockRecovery($recovery, 'failed', $plugins);
-        return OperationJournal::quarantine($dir, $id, $this->journalKeyFile())
+        return OperationJournal::quarantine($dir, $id)
             ? t('A damaged ModMenu journal was set aside: %s', $id)
             : t('ModMenu could not set aside a damaged operation journal: %s', $id);
     }
@@ -600,12 +601,16 @@ class PluginManager extends Base
     {
         $cutoff = time() - 3600;
         foreach (@scandir($dir) ?: [] as $file) {
-            if (preg_match('/\A[0-9a-f]{16}\.json\.tmp\z/', $file) !== 1) {
+            if (preg_match('/\A[0-9a-f]{16}\.php\.tmp\z/', $file) !== 1) {
                 continue;
             }
             $path = $dir . '/' . $file;
-            $stat = @lstat($path);
-            if ($stat !== false && $stat['mtime'] < $cutoff) {
+            try {
+                $stat = SecureFile::inspect($path, false, static fn () => new JournalDamaged());
+            } catch (JournalDamaged) {
+                continue;
+            }
+            if ($stat !== null && $stat['mtime'] < $cutoff) {
                 @unlink($path);
             }
         }
@@ -678,7 +683,8 @@ class PluginManager extends Base
             $lockNames[PluginName::key($name)] ??= $name;
         }
 
-        return OperationJournal::begin(OperationJournal::defaultDir($this->container), array_values($lockNames), $this->journalKeyFile());
+        $keyFile = $this->journalKeyFile();
+        return OperationJournal::begin(OperationJournal::journalDir($keyFile), array_values($lockNames), $keyFile);
     }
 
     private function journalKeyFile(): string

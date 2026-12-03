@@ -4,42 +4,40 @@ namespace Kanboard\Plugin\ModMenu\Model;
 
 use Kanboard\Plugin\ModMenu\Exception\JournalDamaged;
 use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
-use Pimple\Container;
 
 /**
  * The caller holds the plugin locks while writing. A recovery scan can read
  * the last published snapshot to find the locks, then reload under those
  * locks before applying any steps.
- * A DATA_DIR writer can still delete an open journal or replace it with an
- * earlier snapshot of that same open journal, suppressing or shortening recovery.
  */
 final class OperationJournal
 {
     public const KEY_FILE = '.modmenu-journal-key.php';
+    public const STATE_DIR = '.modmenu-state';
 
-    private const VERSION = 3;
+    private const VERSION = 4;
     private const MAX_JOURNAL_BYTES = 256 * 1024;
     private const KEY_BYTES = 32;
-    private const NONCE_BYTES = 16;
     private const GUARD = "<?php exit; ?>\n";
-    private const TOMBSTONE = self::GUARD.'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
     private const KEY_TEMP_SUFFIX = '.tmp.php';
-    private const MARKER_PREFIX = '.modmenu-journal-open-';
 
     private function __construct(
         private readonly string $dir,
         private readonly string $id,
-        private readonly string $pluginsDir,
         private readonly string $key,
-        private readonly string $nonce,
         public readonly array $locks,
         private array $steps = []
     ) {
     }
 
-    public static function defaultDir(Container $container): string
+    public static function stateDir(string $keyFile): string
     {
-        return PrivateState::defaultDir($container).'/journal';
+        return dirname($keyFile).'/'.self::STATE_DIR;
+    }
+
+    public static function journalDir(string $keyFile): string
+    {
+        return self::stateDir($keyFile).'/journal';
     }
 
     public static function begin(string $dir, array $lockNames, string $keyFile): self
@@ -62,23 +60,11 @@ final class OperationJournal
         }
 
         $id = bin2hex(random_bytes(8));
-        $nonce = bin2hex(random_bytes(self::NONCE_BYTES));
-        $pluginsDir = dirname($keyFile);
-        $marker = self::markerPath($pluginsDir, $id);
-        if (! self::writeExclusive($marker, self::GUARD.$nonce, self::writeFailed(...))) {
-            throw self::writeFailed();
-        }
-        // Make the marker and key directory entries durable before the journal.
-        self::syncDirectory($pluginsDir);
-
-        $journal = new self($dir, $id, $pluginsDir, $key, $nonce, $lockNames);
-        try {
-            $journal->write([]);
-        } catch (\Throwable $e) {
-            @unlink($marker);
-            self::syncDirectory($pluginsDir);
-            throw $e;
-        }
+        $journal = new self($dir, $id, $key, $lockNames);
+        $journal->write([]);
+        // Persist the new directories and key before the caller begins changing plugins.
+        self::syncDirectory(dirname($dir));
+        self::syncDirectory(dirname($keyFile));
 
         return $journal;
     }
@@ -109,121 +95,44 @@ final class OperationJournal
 
     public function close(): void
     {
-        $failed = static fn () => new ModMenuException(t('ModMenu could not close its operation journal.'));
-        if (SecureFile::inspect($this->dir, true, self::damaged(...)) === null) {
-            throw $failed();
-        }
-        self::retireMarker(self::markerPath($this->pluginsDir, $this->id), $failed);
-        if (! @unlink($this->path())) {
-            throw $failed();
+        if (! self::directoryExists($this->dir) || ! @unlink($this->path())) {
+            throw new ModMenuException(t('ModMenu could not close its operation journal.'));
         }
         self::syncDirectory($this->dir);
     }
 
-    public static function quarantine(string $dir, string $id, string $keyFile): bool
+    public static function quarantine(string $dir, string $id): bool
     {
-        if (! self::isId($id)) {
+        if (! self::isId($id) || ! self::directoryExists($dir)) {
             return false;
         }
+
+        $path = $dir.'/'.$id.'.php';
         try {
-            self::retireMarker(self::markerPath(dirname($keyFile), $id), self::writeFailed(...));
-        } catch (ModMenuException) {
+            $stat = SecureFile::inspect($path, false, self::damaged(...));
+        } catch (JournalDamaged) {
             return false;
         }
-        if (! @rename($dir.'/'.$id.'.json', $dir.'/'.$id.'.invalid')) {
+        // Only publish a guarded, owner-only file under the quarantine name.
+        if ($stat === null || ($stat['mode'] & 07777) !== 0600
+            || self::readSameFile($path, $stat, strlen(self::GUARD)) !== self::GUARD
+            || ! @rename($path, $dir.'/'.$id.'.invalid.php')) {
             return false;
         }
         self::syncDirectory($dir);
         return true;
     }
 
-    public static function removeStaleMarkers(string $dir, string $keyFile): void
+    private static function directoryExists(string $dir): bool
     {
-        $pluginsDir = dirname($keyFile);
-        $pattern = '/\A'.preg_quote(self::MARKER_PREFIX, '/').'([0-9a-f]{16})\.php\z/';
-        $cutoff = time() - 3600;
-        foreach (@scandir($pluginsDir) ?: [] as $file) {
-            if (preg_match($pattern, $file, $matches) !== 1) {
-                continue;
-            }
-            $marker = $pluginsDir.'/'.$file;
-            clearstatcache(true, $marker);
-            $stat = @lstat($marker);
-            if ($stat === false || ($stat['mode'] & 0170000) !== 0100000 || $stat['mtime'] >= $cutoff) {
-                continue;
-            }
-            $journal = $dir.'/'.$matches[1].'.json';
-            clearstatcache(true, $journal);
-            if (@lstat($journal) === false) {
-                try {
-                    self::retireMarker($marker, self::writeFailed(...));
-                } catch (ModMenuException) {
-                    // Retry orphan cleanup on the next scan.
-                }
-            }
-        }
-    }
-
-    private static function markerPath(string $pluginsDir, string $id): string
-    {
-        return $pluginsDir.'/'.self::MARKER_PREFIX.$id.'.php';
-    }
-
-    /** @param callable(): ModMenuException $failed */
-    private static function retireMarker(string $path, callable $failed): void
-    {
-        try {
-            $stat = SecureFile::inspect($path, false, self::damaged(...));
-        } catch (JournalDamaged) {
-            $stat = false;
-        }
-        if ($stat === null) {
-            return;
-        }
-        if ($stat === false || ($stat['mode'] & 07777) !== 0600) {
-            // Unsafe markers cannot authorize recovery. Remove the entry without opening it.
-            if (! @unlink($path)) {
-                throw $failed();
-            }
-            self::syncDirectory(dirname($path));
-            return;
-        }
-        if (! function_exists('fsync') || ($handle = @fopen($path, 'r+b')) === false) {
-            throw $failed();
-        }
-
-        try {
-            $length = strlen(self::TOMBSTONE);
-            if (! SecureFile::sameFile($handle, $stat)
-                || ($original = @stream_get_contents($handle, $length + 1)) === false
-                || strlen($original) > $length || ! @rewind($handle)) {
-                throw $failed();
-            }
-
-            // The marker must stay retired even if a crash restores its directory entry.
-            if (@fwrite($handle, self::TOMBSTONE) !== $length || ! @fflush($handle) || ! @fsync($handle)) {
-                // Restore the live marker so recovery can retry after a failed write or sync.
-                if (@rewind($handle) && @fwrite($handle, $original) === strlen($original)
-                    && @ftruncate($handle, strlen($original)) && @fflush($handle)) {
-                    @fsync($handle);
-                }
-                throw $failed();
-            }
-
-            $current = SecureFile::inspect($path, false, $failed);
-            if ($current === null || ! SecureFile::sameFile($handle, $current) || ! @unlink($path)) {
-                throw $failed();
-            }
-        } finally {
-            fclose($handle);
-        }
-        self::syncDirectory(dirname($path));
+        return SecureFile::inspect(dirname($dir), true, self::damaged(...)) !== null
+            && SecureFile::inspect($dir, true, self::damaged(...)) !== null;
     }
 
     /** @return list<string> */
     public static function pending(string $dir): array
     {
-        if (SecureFile::inspect($dir, true, self::damaged(...)) === null) {
+        if (! self::directoryExists($dir)) {
             return [];
         }
 
@@ -234,8 +143,8 @@ final class OperationJournal
 
         $ids = [];
         foreach ($files as $file) {
-            if (str_ends_with($file, '.json') && self::isId($id = substr($file, 0, -5))) {
-                $ids[] = $id;
+            if (preg_match('/\A[0-9a-f]{16}\.php\z/', $file) === 1) {
+                $ids[] = substr($file, 0, -4);
             }
         }
 
@@ -244,46 +153,29 @@ final class OperationJournal
 
     public static function load(string $dir, string $id, string $keyFile): self
     {
-        $journal = self::readAuthenticated($dir, $id, $keyFile);
-        $marker = self::readGuardedHex(self::markerPath($journal->pluginsDir, $id), self::NONCE_BYTES);
-        if ($marker !== $journal->nonce) {
+        if (! self::isId($id) || ! self::directoryExists($dir)) {
             throw new JournalDamaged();
         }
 
-        return $journal;
-    }
-
-    /** @return list<string> Authenticated lock names even if the writer has removed the marker. */
-    public static function recoveryLocks(string $dir, string $id, string $keyFile): array
-    {
-        return self::readAuthenticated($dir, $id, $keyFile)->locks;
-    }
-
-    private static function readAuthenticated(string $dir, string $id, string $keyFile): self
-    {
-        if (! self::isId($id) || SecureFile::inspect($dir, true, self::damaged(...)) === null) {
-            throw new JournalDamaged();
-        }
-
-        $path = $dir.'/'.$id.'.json';
+        $path = $dir.'/'.$id.'.php';
         $stat = SecureFile::inspect($path, false, self::damaged(...));
         if ($stat === null || ($stat['mode'] & 07777) !== 0600 || $stat['size'] > self::MAX_JOURNAL_BYTES
-            || ($json = @file_get_contents($path, false, null, 0, self::MAX_JOURNAL_BYTES + 1)) === false
-            || strlen($json) > self::MAX_JOURNAL_BYTES) {
+            || ($contents = @file_get_contents($path, false, null, 0, self::MAX_JOURNAL_BYTES + 1)) === false
+            || strlen($contents) > self::MAX_JOURNAL_BYTES || ! str_starts_with($contents, self::GUARD)) {
             throw new JournalDamaged();
         }
 
         try {
-            $document = json_decode($json, false, 8, JSON_THROW_ON_ERROR);
+            $document = json_decode(substr($contents, strlen(self::GUARD)), false, 8, JSON_THROW_ON_ERROR);
         } catch (\JsonException) {
             throw new JournalDamaged();
         }
 
         if (! is_object($document)
-            || ! self::hasKeys((array) $document, ['id', 'locks', 'mac', 'nonce', 'steps', 'v'])
+            || ! self::hasKeys((array) $document, ['id', 'locks', 'mac', 'steps', 'v'])
             || $document->v !== self::VERSION || $document->id !== $id
             || ! self::validLocks($document->locks) || ! is_array($document->steps)
-            || ! is_string($document->mac) || ! is_string($document->nonce)) {
+            || ! is_string($document->mac)) {
             throw new JournalDamaged();
         }
 
@@ -297,11 +189,11 @@ final class OperationJournal
         }
 
         $key = self::readKey($keyFile);
-        if ($key === null || ! hash_equals(self::mac(self::document($id, $document->nonce, $document->locks, $steps), $key), $document->mac)) {
+        if ($key === null || ! hash_equals(self::mac(self::document($id, $document->locks, $steps), $key), $document->mac)) {
             throw new JournalDamaged();
         }
 
-        return new self($dir, $id, dirname($keyFile), $key, $document->nonce, $document->locks, $steps);
+        return new self($dir, $id, $key, $document->locks, $steps);
     }
 
     private function writeStep(int $i, array $step): void
@@ -318,25 +210,31 @@ final class OperationJournal
 
     private function write(array $steps): void
     {
-        SecureFile::ensureDir($this->dir, self::damaged(...), self::writeFailed(...));
+        $this->ensureDir();
         $path = $this->path();
         $temp = $path.'.tmp';
-        $document = self::document($this->id, $this->nonce, $this->locks, $steps);
+        $document = self::document($this->id, $this->locks, $steps);
         $document['mac'] = self::mac($document, $this->key);
-        $contents = json_encode($document, JSON_THROW_ON_ERROR);
+        $contents = self::GUARD.json_encode($document, JSON_THROW_ON_ERROR);
         if (strlen($contents) > self::MAX_JOURNAL_BYTES || ! self::writeExclusive($temp, $contents, self::writeFailed(...))) {
             throw self::writeFailed();
         }
-        if (! @rename($temp, $path)) {
+        if (SecureFile::inspect($temp, false, self::writeFailed(...)) === null || ! @rename($temp, $path)) {
             @unlink($temp);
             throw self::writeFailed();
         }
         self::syncDirectory($this->dir);
     }
 
-    private static function document(string $id, string $nonce, array $locks, array $steps): array
+    private function ensureDir(): void
     {
-        return ['v' => self::VERSION, 'id' => $id, 'nonce' => $nonce, 'locks' => $locks, 'steps' => $steps];
+        SecureFile::ensureDir(dirname($this->dir), self::damaged(...), self::writeFailed(...));
+        SecureFile::ensureDir($this->dir, self::damaged(...), self::writeFailed(...));
+    }
+
+    private static function document(string $id, array $locks, array $steps): array
+    {
+        return ['v' => self::VERSION, 'id' => $id, 'locks' => $locks, 'steps' => $steps];
     }
 
     private static function mac(array $document, string $key): string
@@ -483,7 +381,7 @@ final class OperationJournal
 
     private function path(): string
     {
-        return $this->dir.'/'.$this->id.'.json';
+        return $this->dir.'/'.$this->id.'.php';
     }
 
     private static function validLocks(mixed $locks): bool

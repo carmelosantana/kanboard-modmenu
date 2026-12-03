@@ -7,7 +7,6 @@ use Kanboard\Plugin\ModMenu\Exception\JournalDamaged;
 use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
-use Pimple\Container;
 use Throwable;
 
 function link(string $target, string $link): bool
@@ -26,9 +25,6 @@ function usleep(int $microseconds): void
 function fsync($handle): bool
 {
     $path = stream_get_meta_data($handle)['uri'];
-    if ($path === OperationJournalTest::$failSyncFor) {
-        return false;
-    }
     $synced = \fsync($handle);
     if (OperationJournalTest::$afterSync !== null) {
         (OperationJournalTest::$afterSync)($path);
@@ -36,21 +32,11 @@ function fsync($handle): bool
     return $synced;
 }
 
-function fopen(string $path, string $mode, ...$args)
-{
-    if (OperationJournalTest::$beforeOpen !== null) {
-        (OperationJournalTest::$beforeOpen)($path, $mode);
-    }
-    return \fopen($path, $mode, ...$args);
-}
-
 class OperationJournalTest extends TestCase
 {
     private const FIXTURE_KEY = '0123456789abcdef0123456789abcdef';
-    private const KEY_GUARD = "<?php exit; ?>\n";
-    private const TOMBSTONE = self::KEY_GUARD.'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
+    private const GUARD = "<?php exit; ?>\n";
     private const ID = '0123456789abcdef';
-    private const NONCE = '0123456789abcdef0123456789abcdef';
     private const LOCKS = ['Legacy', 'Successor'];
     private const REMOVE = ['op' => 'remove_copy', 'name' => 'Successor', 'role' => 'disabled', 'activated' => false];
     private const COMMIT = ['op' => 'commit'];
@@ -62,14 +48,12 @@ class OperationJournalTest extends TestCase
     public static bool $failLink = false;
     public static ?\Closure $onKeyRetry = null;
     public static ?\Closure $afterSync = null;
-    public static ?string $failSyncFor = null;
-    public static ?\Closure $beforeOpen = null;
 
     protected function setUp(): void
     {
         $this->root = sys_get_temp_dir().'/modmenu-journal-'.bin2hex(random_bytes(8));
-        $this->dir = $this->root.'/journal';
         $this->keyFile = $this->root.'/.modmenu-journal-key.php';
+        $this->dir = OperationJournal::journalDir($this->keyFile);
         mkdir($this->root, 0700);
     }
 
@@ -78,13 +62,17 @@ class OperationJournalTest extends TestCase
         self::$failLink = false;
         self::$onKeyRetry = null;
         self::$afterSync = null;
-        self::$failSyncFor = null;
-        self::$beforeOpen = null;
+        if (! is_dir($this->root)) {
+            return;
+        }
         if (is_dir($this->dir)) {
             foreach (new FilesystemIterator($this->dir) as $entry) {
                 unlink($entry->getPathname());
             }
             rmdir($this->dir);
+        }
+        if (is_dir(dirname($this->dir))) {
+            rmdir(dirname($this->dir));
         }
         foreach (new FilesystemIterator($this->root) as $entry) {
             unlink($entry->getPathname());
@@ -98,11 +86,86 @@ class OperationJournalTest extends TestCase
         $this->assertInstanceOf(ModMenuException::class, new JournalDamaged());
     }
 
+    public function testJournalLivesBesideTheKey(): void
+    {
+        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        [$id] = OperationJournal::pending($this->dir);
+        $path = dirname($this->keyFile).'/.modmenu-state/journal/'.$id.'.php';
+
+        $this->assertFileExists($path);
+        $this->assertSame(0600, fileperms($path) & 07777);
+        $this->assertStringStartsWith(self::GUARD, file_get_contents($path));
+
+        $include = 'include '.var_export($path, true).'; echo "include returned";';
+        exec(escapeshellarg(PHP_BINARY).' -r '.escapeshellarg($include), $output, $exitCode);
+        $this->assertSame(0, $exitCode);
+        $this->assertSame([], $output);
+    }
+
+    public function testNoOpenMarkerIsWritten(): void
+    {
+        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+
+        $this->assertSame([], glob($this->root.'/.modmenu-journal-open-*'));
+    }
+
+    public function testCloseIsOneUnlink(): void
+    {
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        [$id] = OperationJournal::pending($this->dir);
+        $synced = [];
+        self::$afterSync = static function (string $path) use (&$synced): void {
+            $synced[] = $path;
+        };
+
+        $journal->close();
+
+        $this->assertSame([], OperationJournal::pending($this->dir));
+        $this->assertSame([], glob($this->dir.'/'.$id.'.*'));
+        $this->assertSame([$this->dir], $synced);
+    }
+
+    public function testClosedJournalCannotBeReplayed(): void
+    {
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        $journal->record(self::REMOVE);
+        [$id] = OperationJournal::pending($this->dir);
+        $journal->close();
+
+        $this->assertFileDoesNotExist($this->dir.'/'.$id.'.php');
+        $this->expectException(JournalDamaged::class);
+        OperationJournal::load($this->dir, $id, $this->keyFile);
+    }
+
+    public function testQuarantineKeepsGuard(): void
+    {
+        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        [$id] = OperationJournal::pending($this->dir);
+        $damaged = self::GUARD.'{';
+        file_put_contents($this->dir.'/'.$id.'.php', $damaged);
+
+        $this->assertTrue(OperationJournal::quarantine($this->dir, $id));
+        $this->assertSame([], OperationJournal::pending($this->dir));
+        $this->assertSame($damaged, file_get_contents($this->dir.'/'.$id.'.invalid.php'));
+    }
+
+    public function testUnguardedJournalIsRefused(): void
+    {
+        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        [$id] = OperationJournal::pending($this->dir);
+        $path = $this->dir.'/'.$id.'.php';
+        $document = substr(file_get_contents($path), strlen(self::GUARD));
+        file_put_contents($path, $document);
+
+        $this->assertFalse(OperationJournal::quarantine($this->dir, $id));
+        $this->assertFileDoesNotExist($this->dir.'/'.$id.'.invalid.php');
+        $this->expectException(JournalDamaged::class);
+        OperationJournal::load($this->dir, $id, $this->keyFile);
+    }
+
     public function testRecordsSurviveAReload(): void
     {
         // Mutations: omit a write on record/update, or omit the unlink on close.
-        $container = new Container(['modMenuPrivateStateDir' => $this->root]);
-        $this->assertSame($this->dir, OperationJournal::defaultDir($container));
         $this->assertSame([], OperationJournal::pending($this->dir));
 
         $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
@@ -111,8 +174,8 @@ class OperationJournalTest extends TestCase
         [$id] = $ids;
         $this->assertMatchesRegularExpression('/\A[0-9a-f]{16}\z/', $id);
         $this->assertJsonStringEqualsJsonString(
-            self::document($id, [], key: $this->readFixtureKey(), nonce: $this->readFixtureNonce($id)),
-            file_get_contents($this->dir.'/'.$id.'.json')
+            self::document($id, [], key: $this->readFixtureKey()),
+            substr(file_get_contents($this->dir.'/'.$id.'.php'), strlen(self::GUARD))
         );
 
         $steps = [
@@ -137,29 +200,29 @@ class OperationJournalTest extends TestCase
         $this->assertSame($steps, OperationJournal::load($this->dir, $id, $this->keyFile)->steps());
 
         $reloaded->close();
-        $this->assertFileDoesNotExist($this->dir.'/'.$id.'.json');
-        $this->assertFileDoesNotExist($this->markerFile($id));
+        $this->assertFileDoesNotExist($this->dir.'/'.$id.'.php');
         $this->assertSame([], OperationJournal::pending($this->dir));
     }
 
     public function testWriteIsAtomic(): void
     {
-        // Mutation: write directly to .json instead of replacing it with .tmp.
+        // Mutation: write directly to .php instead of renaming the .php.tmp file.
         $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         [$id] = OperationJournal::pending($this->dir);
-        $file = $this->dir.'/'.$id.'.json';
+        $file = $this->dir.'/'.$id.'.php';
         $old = fopen($file, 'rb');
         try {
             $journal->record(self::REMOVE);
-            $this->assertJsonStringEqualsJsonString(
-                self::document($id, [], key: $this->readFixtureKey(), nonce: $this->readFixtureNonce($id)),
+            $this->assertSame(
+                self::GUARD.self::document($id, [], key: $this->readFixtureKey()),
                 stream_get_contents($old)
             );
         } finally {
             fclose($old);
         }
 
-        file_put_contents($file.'.tmp', '{');
+        file_put_contents($file.'.tmp', self::GUARD.'{');
+        chmod($file.'.tmp', 0600);
         $this->assertSame([$id], OperationJournal::pending($this->dir));
         $this->assertSame([self::REMOVE], OperationJournal::load($this->dir, $id, $this->keyFile)->steps());
     }
@@ -190,14 +253,11 @@ class OperationJournalTest extends TestCase
     public function testLoadRejectsHostileRecords(string $id, ?string $json, int $mode = 0600): void
     {
         // Mutations: drop a schema, name, lock, id, role or file mode check and its fixture loads.
-        mkdir($this->dir, 0700);
+        mkdir($this->dir, 0700, true);
         $this->writeFixtureKey();
-        $marker = $this->markerFile($id);
-        file_put_contents($marker, self::KEY_GUARD.self::NONCE);
-        chmod($marker, 0600);
         if ($json !== null) {
-            $file = $this->dir.'/'.$id.'.json';
-            file_put_contents($file, $json);
+            $file = $this->dir.'/'.$id.'.php';
+            file_put_contents($file, self::GUARD.$json);
             chmod($file, $mode);
         }
 
@@ -213,12 +273,8 @@ class OperationJournalTest extends TestCase
         yield 'owner read-only file' => [$id, self::document($id, []), 0400];
         yield 'bad JSON' => [$id, '{'];
         yield 'wrong schema version' => [$id, self::document($id, [], ['v' => 1])];
-        $legacy = ['v' => 2, 'id' => $id, 'locks' => self::LOCKS, 'steps' => []];
-        $legacy['mac'] = hash_hmac('sha256', json_encode($legacy, JSON_THROW_ON_ERROR), self::FIXTURE_KEY);
-        yield 'signed v2 without a nonce' => [$id, json_encode($legacy, JSON_THROW_ON_ERROR)];
-        yield 'string schema version' => [$id, self::document($id, [], ['v' => '3'])];
+        yield 'string schema version' => [$id, self::document($id, [], ['v' => '4'])];
         yield 'unknown document field' => [$id, self::document($id, [], ['url' => '/tmp/foreign'])];
-        yield 'absolute nonce' => [$id, self::document($id, [], ['nonce' => '/tmp/foreign'])];
         yield 'non-hex filename' => ['nonhex', self::document('nonhex', [])];
         yield 'absolute document id' => [$id, self::document('/tmp/foreign', [])];
         yield 'mismatched id' => [$id, self::document('fedcba9876543210', [])];
@@ -310,11 +366,11 @@ class OperationJournalTest extends TestCase
         $mask = umask(0000);
         try {
             $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+            $this->assertSame(0700, fileperms(dirname($this->dir)) & 0777);
             $this->assertSame(0700, fileperms($this->dir) & 0777);
             $this->assertSame(0600, fileperms($this->keyFile) & 07777);
             [$id] = OperationJournal::pending($this->dir);
-            $this->assertSame(0600, fileperms($this->markerFile($id)) & 07777);
-            $file = $this->dir.'/'.$id.'.json';
+            $file = $this->dir.'/'.$id.'.php';
             $this->assertSame(0600, fileperms($file) & 0777);
             $journal->record(self::REMOVE);
             clearstatcache(true, $file);
@@ -329,285 +385,8 @@ class OperationJournalTest extends TestCase
         // Mutation: publish the random key as raw bytes or omit the PHP guard.
         OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         $contents = file_get_contents($this->keyFile);
-        $this->assertStringStartsWith(self::KEY_GUARD, $contents);
-        $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', substr($contents, strlen(self::KEY_GUARD)));
-    }
-
-    public function testOpenMarkerHasAnExactPhpGuardAndJournalNonce(): void
-    {
-        // Mutations: omit marker creation, guard, or the nonce in the document.
-        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
-        [$id] = OperationJournal::pending($this->dir);
-        $document = json_decode(file_get_contents($this->dir.'/'.$id.'.json'), true, flags: JSON_THROW_ON_ERROR);
-        $this->assertMatchesRegularExpression('/\A[0-9a-f]{32}\z/', $document['nonce'] ?? '');
-        $this->assertSame(self::KEY_GUARD.$document['nonce'], file_get_contents($this->markerFile($id)));
-    }
-
-    /** @dataProvider journalRetirementInterruptions */
-    #[DataProvider('journalRetirementInterruptions')]
-    public function testJournalRetirementCannotReplayAfterInterruption(bool $quarantine, string $stage): void
-    {
-        // Mutations: skip syncing the tombstone or unlink the marker before syncing it.
-        $disabled = $this->root.'/disabled';
-        mkdir($disabled, 0700);
-        mkdir($disabled.'/Legacy', 0700);
-        try {
-            $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
-            $journal->record(['op' => 'move', 'name' => 'Legacy', 'from' => 'disabled', 'to' => 'active', 'aside' => self::ID]);
-            [$id] = OperationJournal::pending($this->dir);
-            $path = $this->dir.'/'.$id.'.json';
-            $snapshot = file_get_contents($path);
-            $marker = $this->markerFile($id);
-            $interrupted = new \RuntimeException('Simulated interruption after sync');
-            $stopAfterSyncing = match ($stage) {
-                'tombstone' => $marker,
-                'marker removed' => $this->root,
-                'journal removed' => $this->dir,
-            };
-            self::$afterSync = static function (string $syncedPath) use ($stopAfterSyncing, $interrupted): void {
-                if ($syncedPath === $stopAfterSyncing) {
-                    throw $interrupted;
-                }
-            };
-            try {
-                if ($quarantine) {
-                    OperationJournal::quarantine($this->dir, $id, $this->keyFile);
-                } else {
-                    $journal->close();
-                }
-                $this->fail('Expected the journal change to stop at the selected sync.');
-            } catch (\RuntimeException $e) {
-                $this->assertSame($interrupted, $e);
-            } finally {
-                self::$afterSync = null;
-            }
-
-            if ($stage === 'tombstone') {
-                $this->assertSame(self::TOMBSTONE, file_get_contents($marker));
-            } else {
-                $this->assertFileDoesNotExist($marker);
-            }
-            $this->assertSame($stage === 'journal removed' ? [] : [$id], OperationJournal::pending($this->dir));
-            $invalid = $this->dir.'/'.$id.'.invalid';
-            $this->assertFileDoesNotExist($invalid);
-            file_put_contents($path, $snapshot);
-            chmod($path, 0600);
-            $container = new Container(['modMenuPrivateStateDir' => $this->root]);
-            $manager = (new PluginManager($container))->setDirectories($this->root, $disabled);
-            $this->assertSame(['A damaged ModMenu journal was set aside: '.$id], $manager->recoverInterrupted());
-            $this->assertSame($snapshot, file_get_contents($invalid));
-            $this->assertFileDoesNotExist($path);
-            $this->assertFileDoesNotExist($marker);
-            $this->assertDirectoryExists($disabled.'/Legacy');
-            $this->assertDirectoryDoesNotExist($this->root.'/Legacy');
-        } finally {
-            @rmdir($this->root.'/Legacy');
-            @rmdir($disabled.'/Legacy');
-            rmdir($disabled);
-        }
-    }
-
-    public static function journalRetirementInterruptions(): iterable
-    {
-        yield 'close after tombstone sync' => [false, 'tombstone'];
-        yield 'close after marker removal' => [false, 'marker removed'];
-        yield 'close after journal removal' => [false, 'journal removed'];
-        yield 'quarantine after tombstone sync' => [true, 'tombstone'];
-        yield 'quarantine after marker removal' => [true, 'marker removed'];
-    }
-
-    public function testFailedMarkerSyncLeavesTheJournalRecoverable(): void
-    {
-        // Mutations: ignore fsync failure or leave the tombstone in place on failure.
-        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
-        $journal->record(self::REMOVE);
-        [$id] = OperationJournal::pending($this->dir);
-        $marker = $this->markerFile($id);
-        $liveMarker = file_get_contents($marker);
-        self::$failSyncFor = $marker;
-        try {
-            $journal->close();
-            $this->fail('Expected marker sync failure to stop close.');
-        } catch (ModMenuException $e) {
-            $this->assertSame('ModMenu could not close its operation journal.', $e->getMessage());
-        } finally {
-            self::$failSyncFor = null;
-        }
-
-        $this->assertSame($liveMarker, file_get_contents($marker));
-        $this->assertSame([self::REMOVE], OperationJournal::load($this->dir, $id, $this->keyFile)->steps());
-        $journal->close();
-        $this->assertFileDoesNotExist($marker);
-        $this->assertSame([], OperationJournal::pending($this->dir));
-    }
-
-    public function testRetirementRefusesAMarkerSwappedBeforeOpen(): void
-    {
-        // Mutation: trust lstat without comparing it to the opened inode.
-        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
-        [$id] = OperationJournal::pending($this->dir);
-        $marker = $this->markerFile($id);
-        $liveMarker = file_get_contents($marker);
-        self::$beforeOpen = static function (string $path, string $mode) use ($marker, $liveMarker): void {
-            if ($path === $marker && $mode === 'r+b') {
-                rename($marker, $marker.'.original');
-                file_put_contents($marker, $liveMarker);
-                chmod($marker, 0600);
-            }
-        };
-        try {
-            $journal->close();
-            $this->fail('Expected the replaced marker to stop close.');
-        } catch (ModMenuException $e) {
-            $this->assertSame('ModMenu could not close its operation journal.', $e->getMessage());
-        } finally {
-            self::$beforeOpen = null;
-        }
-
-        $this->assertSame($liveMarker, file_get_contents($marker.'.original'));
-        $this->assertSame($liveMarker, file_get_contents($marker));
-        $this->assertSame([$id], OperationJournal::pending($this->dir));
-    }
-
-    /** @dataProvider markerCleanupCases */
-    #[DataProvider('markerCleanupCases')]
-    public function testRecoveryContinuesAfterDamagedJournalMarkers(int $mode, bool $failSync): void
-    {
-        // Mutations: refuse to unlink unsafe markers, follow a marker symlink, or propagate a retirement failure.
-        $disabled = $this->root.'/disabled';
-        mkdir($disabled, 0700);
-        mkdir($disabled.'/Legacy', 0700);
-        try {
-            for ($i = 0; $i < 3; $i++) {
-                OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
-            }
-            [$damaged, $linked, $valid] = OperationJournal::pending($this->dir);
-            $damagedPath = $this->dir.'/'.$damaged.'.json';
-            file_put_contents($damagedPath, '{');
-            $marker = $this->markerFile($damaged);
-            $original = file_get_contents($marker);
-            chmod($marker, $mode);
-
-            $symlink = $this->markerFile($linked);
-            $target = $symlink.'.target';
-            $targetContents = file_get_contents($symlink);
-            rename($symlink, $target);
-            symlink($target, $symlink);
-
-            OperationJournal::load($this->dir, $valid, $this->keyFile)
-                ->record(['op' => 'move', 'name' => 'Legacy', 'from' => 'disabled', 'to' => 'active', 'aside' => self::ID]);
-            $orphan = $this->markerFile(self::ID);
-            file_put_contents($orphan, self::TOMBSTONE);
-            chmod($orphan, 0600);
-            touch($orphan, time() - 7200);
-
-            if ($failSync) {
-                self::$failSyncFor = $marker;
-            }
-            $container = new Container(['modMenuPrivateStateDir' => $this->root]);
-            $manager = (new PluginManager($container))->setDirectories($this->root, $disabled);
-            $this->assertSame([
-                ($failSync ? 'ModMenu could not set aside a damaged operation journal: ' : 'A damaged ModMenu journal was set aside: ').$damaged,
-                'A damaged ModMenu journal was set aside: '.$linked,
-                'An interrupted ModMenu change was rolled back: Legacy, Successor.',
-            ], $manager->recoverInterrupted());
-
-            $this->assertSame($failSync ? [$damaged] : [], OperationJournal::pending($this->dir));
-            if ($failSync) {
-                $this->assertSame($original, file_get_contents($marker));
-            } else {
-                $this->assertFileDoesNotExist($marker);
-                $this->assertFileExists($this->dir.'/'.$damaged.'.invalid');
-            }
-            $this->assertFalse(is_link($symlink));
-            $this->assertSame($targetContents, file_get_contents($target));
-            $this->assertFileExists($this->dir.'/'.$linked.'.invalid');
-            $this->assertDirectoryExists($this->root.'/Legacy');
-            $this->assertDirectoryDoesNotExist($disabled.'/Legacy');
-            $this->assertFileDoesNotExist($orphan);
-        } finally {
-            @rmdir($this->root.'/Legacy');
-            @rmdir($disabled.'/Legacy');
-            rmdir($disabled);
-        }
-    }
-
-    public static function markerCleanupCases(): iterable
-    {
-        yield 'group-readable marker' => [0644, false];
-        yield 'owner-only marker with the wrong mode' => [0400, false];
-        yield 'marker retirement fails to sync' => [0600, true];
-    }
-
-    public function testSweepRemovesAnOrphanedTombstone(): void
-    {
-        // Mutation: limit the orphan sweep to markers with a valid nonce.
-        $marker = $this->markerFile(self::ID);
-        file_put_contents($marker, self::TOMBSTONE);
-        chmod($marker, 0600);
-        touch($marker, time() - 7200);
-
-        OperationJournal::removeStaleMarkers($this->dir, $this->keyFile);
-
-        $this->assertFileDoesNotExist($marker);
-    }
-
-    /** @dataProvider unsafeMarkers */
-    #[DataProvider('unsafeMarkers')]
-    public function testLoadRejectsUnsafeOrMismatchedOpenMarkers(string $case): void
-    {
-        // Mutation: trust the signed journal without checking the guarded marker.
-        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
-        [$id] = OperationJournal::pending($this->dir);
-        $marker = $this->markerFile($id);
-        $this->assertFileExists($marker);
-        switch ($case) {
-            case 'missing':
-                unlink($marker);
-                break;
-            case 'symlink':
-                rename($marker, $marker.'.target');
-                symlink($marker.'.target', $marker);
-                break;
-            case 'wrong mode':
-                chmod($marker, 0644);
-                break;
-            case 'wrong nonce':
-                $contents = file_get_contents($marker);
-                $last = substr($contents, -1) === '0' ? '1' : '0';
-                file_put_contents($marker, substr($contents, 0, -1).$last);
-                break;
-            case 'tombstone':
-                file_put_contents($marker, self::TOMBSTONE);
-                break;
-        }
-
-        $this->expectException(JournalDamaged::class);
-        OperationJournal::load($this->dir, $id, $this->keyFile);
-    }
-
-    public static function unsafeMarkers(): iterable
-    {
-        foreach (['missing', 'symlink', 'wrong mode', 'wrong nonce', 'tombstone'] as $case) {
-            yield $case => [$case];
-        }
-    }
-
-    public function testNonceIsCoveredByTheMac(): void
-    {
-        // Mutation: match the marker but exclude the nonce from the MAC.
-        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
-        [$id] = OperationJournal::pending($this->dir);
-        $path = $this->dir.'/'.$id.'.json';
-        $document = json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
-        $this->assertArrayHasKey('nonce', $document);
-        $last = substr($document['nonce'], -1) === '0' ? '1' : '0';
-        $document['nonce'] = substr($document['nonce'], 0, -1).$last;
-        file_put_contents($path, json_encode($document, JSON_THROW_ON_ERROR));
-        file_put_contents($this->markerFile($id), self::KEY_GUARD.$document['nonce']);
-
-        $this->expectException(JournalDamaged::class);
-        OperationJournal::load($this->dir, $id, $this->keyFile);
+        $this->assertStringStartsWith(self::GUARD, $contents);
+        $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', substr($contents, strlen(self::GUARD)));
     }
 
     public function testOversizeJournalIsDamaged(): void
@@ -615,7 +394,7 @@ class OperationJournalTest extends TestCase
         // Mutation: let JSON decoding accept arbitrarily large files.
         OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         [$id] = OperationJournal::pending($this->dir);
-        file_put_contents($this->dir.'/'.$id.'.json', str_repeat(' ', 256 * 1024), FILE_APPEND);
+        file_put_contents($this->dir.'/'.$id.'.php', str_repeat(' ', 256 * 1024), FILE_APPEND);
 
         $this->expectException(JournalDamaged::class);
         OperationJournal::load($this->dir, $id, $this->keyFile);
@@ -634,7 +413,7 @@ class OperationJournalTest extends TestCase
     public function testBeginRetriesAPartiallyPublishedKey(): void
     {
         // Mutation: reject short reads immediately while another worker publishes.
-        $key = self::KEY_GUARD.bin2hex(self::FIXTURE_KEY);
+        $key = self::GUARD.bin2hex(self::FIXTURE_KEY);
         $partial = substr($key, 0, -10);
         file_put_contents($this->keyFile, $partial);
         chmod($this->keyFile, 0600);
@@ -661,7 +440,7 @@ class OperationJournalTest extends TestCase
         $stale = $this->root.'/.modmenu-journal-key.0123456789abcdef.tmp.php';
         $fresh = $this->root.'/.modmenu-journal-key.fedcba9876543210.tmp.php';
         $unrelated = $this->root.'/.modmenu-journal-key.unrelated.tmp.php';
-        $guardedKey = self::KEY_GUARD.bin2hex(self::FIXTURE_KEY);
+        $guardedKey = self::GUARD.bin2hex(self::FIXTURE_KEY);
         foreach ([$stale, $fresh, $unrelated] as $file) {
             file_put_contents($file, $guardedKey);
             chmod($file, 0600);
@@ -690,7 +469,7 @@ class OperationJournalTest extends TestCase
         // Mutation: ignore a failed unlink and report success.
         $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         [$id] = OperationJournal::pending($this->dir);
-        $path = $this->dir.'/'.$id.'.json';
+        $path = $this->dir.'/'.$id.'.php';
         unlink($path);
         mkdir($path, 0700);
 
@@ -711,7 +490,7 @@ class OperationJournalTest extends TestCase
         $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         $journal->record(self::REMOVE);
         [$id] = OperationJournal::pending($this->dir);
-        $before = file_get_contents($this->dir.'/'.$id.'.json');
+        $before = file_get_contents($this->dir.'/'.$id.'.php');
         $key = file_get_contents($this->keyFile);
 
         switch ($case) {
@@ -746,7 +525,7 @@ class OperationJournalTest extends TestCase
 
         $this->assertRejected(fn () => OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile));
         $this->assertSame([$id], OperationJournal::pending($this->dir));
-        $this->assertSame($before, file_get_contents($this->dir.'/'.$id.'.json'));
+        $this->assertSame($before, file_get_contents($this->dir.'/'.$id.'.php'));
         $this->expectException(JournalDamaged::class);
         OperationJournal::load($this->dir, $id, $this->keyFile);
     }
@@ -796,13 +575,11 @@ class OperationJournalTest extends TestCase
 
         $this->assertTrue(pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0);
         $locks = [];
-        $files = ['.', '..', basename($this->keyFile), 'journal'];
         foreach (OperationJournal::pending($this->dir) as $id) {
             $locks[] = OperationJournal::load($this->dir, $id, $this->keyFile)->locks;
-            $files[] = basename($this->markerFile($id));
         }
         $this->assertEqualsCanonicalizing([['Parent'], ['Child']], $locks);
-        $this->assertEqualsCanonicalizing($files, scandir($this->root));
+        $this->assertEqualsCanonicalizing(['.', '..', basename($this->keyFile), '.modmenu-state'], scandir($this->root));
     }
 
     public static function keyPublicationMethods(): iterable
@@ -817,10 +594,10 @@ class OperationJournalTest extends TestCase
         $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         $journal->record(self::REMOVE);
         [$id] = OperationJournal::pending($this->dir);
-        $file = $this->dir.'/'.$id.'.json';
-        $document = json_decode(file_get_contents($file), true, flags: JSON_THROW_ON_ERROR);
+        $file = $this->dir.'/'.$id.'.php';
+        $document = json_decode(substr(file_get_contents($file), strlen(self::GUARD)), true, flags: JSON_THROW_ON_ERROR);
         $document['steps'][0]['activated'] = true;
-        file_put_contents($file, json_encode($document, JSON_THROW_ON_ERROR));
+        file_put_contents($file, self::GUARD.json_encode($document, JSON_THROW_ON_ERROR));
 
         $this->expectException(JournalDamaged::class);
         OperationJournal::load($this->dir, $id, $this->keyFile);
@@ -828,33 +605,22 @@ class OperationJournalTest extends TestCase
 
     private function writeFixtureKey(): void
     {
-        file_put_contents($this->keyFile, self::KEY_GUARD.bin2hex(self::FIXTURE_KEY));
+        file_put_contents($this->keyFile, self::GUARD.bin2hex(self::FIXTURE_KEY));
         chmod($this->keyFile, 0600);
-    }
-
-    private function markerFile(string $id): string
-    {
-        return $this->root.'/.modmenu-journal-open-'.$id.'.php';
-    }
-
-    private function readFixtureNonce(string $id): string
-    {
-        return substr(file_get_contents($this->markerFile($id)), strlen(self::KEY_GUARD));
     }
 
     private function readFixtureKey(): string
     {
-        return hex2bin(substr(file_get_contents($this->keyFile), strlen(self::KEY_GUARD)));
+        return hex2bin(substr(file_get_contents($this->keyFile), strlen(self::GUARD)));
     }
 
     private static function document(
         string $id,
         array $steps,
         array $overrides = [],
-        string $key = self::FIXTURE_KEY,
-        string $nonce = self::NONCE
+        string $key = self::FIXTURE_KEY
     ): string {
-        $fields = ['v' => 3, 'id' => $id, 'nonce' => $nonce, 'locks' => self::LOCKS, 'steps' => $steps];
+        $fields = ['v' => 4, 'id' => $id, 'locks' => self::LOCKS, 'steps' => $steps];
         $document = $overrides + $fields;
         $canonical = array_replace($fields, array_intersect_key($document, $fields));
         if (is_array($canonical['steps'])) {

@@ -875,8 +875,7 @@ class PluginManagerTest extends Base
     #[\PHPUnit\Framework\Attributes\DataProvider('migrationJournalSteps')]
     public function testRecordIsWrittenBeforeEachStep(string $requirementAction, array $expectedOps): void
     {
-        $this->container['modMenuPrivateStateDir'] = $this->root . '/state';
-        $dir = OperationJournal::defaultDir($this->container);
+        $dir = $this->recoveryJournalDir();
         $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
 
         $requires = [];
@@ -1021,19 +1020,17 @@ class PluginManagerTest extends Base
 
     private function journalKeyFile(): string
     {
-        return $this->active . '/.modmenu-journal-key.php';
+        return $this->active . '/' . OperationJournal::KEY_FILE;
     }
 
-    private function activeEntriesWithoutJournalKey(): array
+    private function activeEntriesWithoutJournalState(): array
     {
-        return array_values(array_diff(scandir($this->active), [OperationJournal::KEY_FILE]));
+        return array_values(array_diff(scandir($this->active), [OperationJournal::KEY_FILE, OperationJournal::STATE_DIR]));
     }
 
     private function recoveryJournalDir(): string
     {
-        $this->container['modMenuPrivateStateDir'] = $this->root . '/state';
-        mkdir($this->root . '/state', 0700);
-        return OperationJournal::defaultDir($this->container);
+        return OperationJournal::journalDir($this->journalKeyFile());
     }
 
     private function journalInterruptedMove(): string
@@ -1155,7 +1152,7 @@ class PluginManagerTest extends Base
 
         $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted($recovery));
         $this->assertSame(['status' => 'failed', 'plugins' => ['Alpha'], 'changed' => false], $recovery);
-        $this->assertFileExists($dir . '/' . $id . '.invalid');
+        $this->assertFileExists($dir . '/' . $id . '.invalid.php');
         $this->assertSame([], OperationJournal::pending($dir));
     }
 
@@ -1258,14 +1255,14 @@ class PluginManagerTest extends Base
     {
         $dir = $this->journalInterruptedMove();
         [$id] = OperationJournal::pending($dir);
-        $path = $dir . '/' . $id . '.json';
-        $data = json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
+        $path = $dir . '/' . $id . '.php';
+        $data = json_decode(substr(file_get_contents($path), strlen("<?php exit; ?>\n")), true, flags: JSON_THROW_ON_ERROR);
         $data['steps'][] = ['op' => 'remove_copy', 'name' => '../Alpha', 'role' => 'disabled', 'activated' => false];
-        file_put_contents($path, json_encode($data, JSON_THROW_ON_ERROR));
+        file_put_contents($path, "<?php exit; ?>\n" . json_encode($data, JSON_THROW_ON_ERROR));
 
         $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted());
         $this->assertSame([], OperationJournal::pending($dir));
-        $this->assertFileExists($dir . '/' . $id . '.invalid');
+        $this->assertFileExists($dir . '/' . $id . '.invalid.php');
         $this->assertDirectoryExists($this->disabled . '/Alpha');
         $this->assertDirectoryDoesNotExist($this->active . '/Alpha');
     }
@@ -1286,19 +1283,19 @@ class PluginManagerTest extends Base
         OperationJournal::begin($dir, ['Evil'], $key)
             ->record(['op' => 'move', 'name' => 'Evil', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
         [$id] = OperationJournal::pending($dir);
-        $path = $dir . '/' . $id . '.json';
+        $path = $dir . '/' . $id . '.php';
         if ($case === 'missing key') {
             if (is_file($key)) {
                 unlink($key);
             }
         } elseif ($case !== 'foreign key') {
-            $document = json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
+            $document = json_decode(substr(file_get_contents($path), strlen("<?php exit; ?>\n")), true, flags: JSON_THROW_ON_ERROR);
             if ($case === 'missing mac') {
                 unset($document['mac']);
             } else {
                 $document['mac'] = str_repeat('0', 64);
             }
-            file_put_contents($path, json_encode($document, JSON_THROW_ON_ERROR));
+            file_put_contents($path, "<?php exit; ?>\n" . json_encode($document, JSON_THROW_ON_ERROR));
         }
 
         $manager = (new LockOrderSpyPluginManager($this->container))->setDirectories($this->active, $this->disabled);
@@ -1307,8 +1304,7 @@ class PluginManagerTest extends Base
         $this->assertDirectoryExists($this->disabled . '/Evil');
         $this->assertDirectoryDoesNotExist($this->active . '/Evil');
         $this->assertSame([], OperationJournal::pending($dir));
-        $this->assertFileExists($dir . '/' . $id . '.invalid');
-        $this->assertFileDoesNotExist(dirname($key) . '/.modmenu-journal-open-' . $id . '.php');
+        $this->assertFileExists($dir . '/' . $id . '.invalid.php');
         if ($case === 'missing key') {
             $this->assertFileDoesNotExist($key);
         }
@@ -1321,37 +1317,12 @@ class PluginManagerTest extends Base
         }
     }
 
-    public function testMarkerlessSignedJournalWaitsForPluginLocks(): void
-    {
-        // Mutations: quarantine before locking, or allow recovery from the signed JSON alone.
-        $dir = $this->journalInterruptedMove();
-        [$id] = OperationJournal::pending($dir);
-        $path = $dir . '/' . $id . '.json';
-        $snapshot = file_get_contents($path);
-        $invalid = $dir . '/' . $id . '.invalid';
-
-        $holder = (new PluginManager($this->container))->setDirectories($this->active, $this->disabled);
-        $holder->withPluginLocks(['Alpha', 'Beta'], function () use ($id, $path, $snapshot, $invalid): void {
-            unlink($this->active . '/.modmenu-journal-open-' . $id . '.php');
-            $this->assertSame([], $this->manager->recoverInterrupted($recovery));
-            $this->assertSame(['status' => 'busy', 'plugins' => ['Alpha', 'Beta'], 'changed' => false], $recovery);
-            $this->assertSame($snapshot, file_get_contents($path));
-            $this->assertFileDoesNotExist($invalid);
-        });
-
-        $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted());
-        $this->assertSame('disabled', $this->manager->installedMap()['Alpha']['status']);
-        $this->assertFileDoesNotExist($path);
-        $this->assertSame($snapshot, file_get_contents($invalid));
-    }
-
-    public function testMarkerlessJournalThatClosesDuringLockAcquisitionIsIgnored(): void
+    public function testJournalThatClosesDuringLockAcquisitionIsIgnored(): void
     {
         // Mutation: report damage from the scan even though the owner completed close.
         $dir = $this->journalInterruptedMove();
         [$id] = OperationJournal::pending($dir);
         $journal = OperationJournal::load($dir, $id, $this->journalKeyFile());
-        unlink($this->active . '/.modmenu-journal-open-' . $id . '.php');
 
         $manager = (new class ($this->container, $journal) extends PluginManager {
             public function __construct($container, private ?OperationJournal $closingJournal)
@@ -1370,52 +1341,8 @@ class PluginManagerTest extends Base
         $this->assertSame([], $manager->recoverInterrupted($recovery));
         $this->assertSame(['status' => 'complete', 'plugins' => [], 'changed' => false], $recovery);
         $this->assertSame([], OperationJournal::pending($dir));
-        $this->assertFileDoesNotExist($dir . '/' . $id . '.invalid');
+        $this->assertFileDoesNotExist($dir . '/' . $id . '.invalid.php');
         $this->assertSame('disabled', $manager->installedMap()['Alpha']['status']);
-    }
-
-    public function testRecoveryLeavesOrphanMarkersAloneWithoutARecoveryLock(): void
-    {
-        // Mutation: sweep markers when the journal directory and its recovery lock are absent.
-        $dir = $this->recoveryJournalDir();
-        $marker = $this->active . '/.modmenu-journal-open-0123456789abcdef.php';
-        file_put_contents($marker, "<?php exit; ?>\n" . str_repeat('0', 32));
-        chmod($marker, 0600);
-        $this->assertTrue(touch($marker, time() - 7200));
-        $this->assertDirectoryDoesNotExist($dir);
-
-        $this->assertSame([], $this->manager->recoverInterrupted());
-        $this->assertFileExists($marker);
-    }
-
-    public function testRecoverySweepsOnlyStaleOrphanMarkers(): void
-    {
-        // Mutations: skip the sweep or remove any marker based on age alone.
-        $dir = $this->recoveryJournalDir();
-        OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile());
-        [$id] = OperationJournal::pending($dir);
-        $live = $this->active . '/.modmenu-journal-open-' . $id . '.php';
-        $stale = $this->active . '/.modmenu-journal-open-0123456789abcdef.php';
-        $fresh = $this->active . '/.modmenu-journal-open-fedcba9876543210.php';
-        $peer = $this->active . '/.modmenu-journal-open-unrelated.php';
-        foreach ([$stale, $fresh, $peer] as $marker) {
-            file_put_contents($marker, "<?php exit; ?>\n" . str_repeat('0', 32));
-            chmod($marker, 0600);
-        }
-        foreach ([$live, $stale, $peer] as $marker) {
-            $this->assertTrue(touch($marker, time() - 7200));
-        }
-
-        $holder = (new PluginManager($this->container))->setDirectories($this->active, $this->disabled);
-        $holder->withPluginLocks(['Alpha'], function () use ($dir, $id, $live, $stale, $fresh, $peer): void {
-            $this->assertSame([], $this->manager->recoverInterrupted($recovery));
-            $this->assertSame('busy', $recovery['status']);
-            $this->assertSame([$id], OperationJournal::pending($dir));
-            $this->assertFileExists($live);
-            $this->assertFileDoesNotExist($stale);
-            $this->assertFileExists($fresh);
-            $this->assertFileExists($peer);
-        });
     }
 
     /** @dataProvider unusableJournalKeyPaths */
@@ -1443,6 +1370,28 @@ class PluginManagerTest extends Base
         yield 'non-PHP override' => ['custom.key'];
     }
 
+    public function testJournalNeverTouchesDataDir(): void
+    {
+        $this->container['modMenuPrivateStateDir'] = $dataDir = $this->root . '/state';
+        mkdir($dataDir, 0700);
+        $dir = $this->recoveryJournalDir();
+        $key = $this->journalKeyFile();
+        $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
+        $manager = (new MigrationTestPluginManager($this->container))->setDirectories($this->active, $this->disabled);
+        $manager->beforeEnable = function () use ($dir, $key, $dataDir): void {
+            $this->assertDirectoryDoesNotExist($dataDir . '/journal');
+            $ids = OperationJournal::pending($dir);
+            $this->assertCount(1, $ids);
+            $this->assertSame(['move'], array_column(OperationJournal::load($dir, $ids[0], $key)->steps(), 'op'));
+        };
+
+        $manager->resolveAndActivate('Alpha', 'enable', '', []);
+
+        $this->assertSame('active', $manager->installedMap()['Alpha']['status']);
+        $this->assertSame([], OperationJournal::pending($dir));
+        $this->assertDirectoryDoesNotExist($dataDir . '/journal');
+    }
+
     public function testJournalKeyLivesInActiveDirectoryAndSurvivesUninstall(): void
     {
         $dir = $this->recoveryJournalDir();
@@ -1450,7 +1399,7 @@ class PluginManagerTest extends Base
         $this->manager->resolveAndActivate('Alpha', 'enable', '', []);
 
         $this->assertFileExists($this->journalKeyFile());
-        $this->assertFileDoesNotExist(dirname($dir) . '/' . OperationJournal::KEY_FILE);
+        $this->assertDirectoryExists($dir);
         $this->assertSame(['Alpha'], array_keys($this->manager->installedMap()));
         $this->assertSame(['Alpha'], array_column($this->manager->listInstalled(), 'name'));
 
@@ -1459,32 +1408,34 @@ class PluginManagerTest extends Base
         $this->assertFileExists($this->journalKeyFile());
     }
 
-    public function testOpenJournalMarkersAreIgnoredByListingsAndUninstall(): void
+    public function testJournalStateIsIgnoredByListingsAndUninstall(): void
     {
         $dir = $this->recoveryJournalDir();
         $this->seedPlugin($this->active, 'Alpha', '1.0.0');
         $journal = OperationJournal::begin($dir, ['Beta'], $this->journalKeyFile());
         [$id] = OperationJournal::pending($dir);
-        $marker = $this->active . '/.modmenu-journal-open-' . $id . '.php';
-        $this->assertFileExists($marker);
+        $path = $dir . '/' . $id . '.php';
+        $this->assertFileExists($path);
         $this->assertSame(['Alpha'], array_keys($this->manager->installedMap()));
         $this->assertSame(['Alpha'], array_column($this->manager->listInstalled(), 'name'));
 
         $this->manager->uninstall('Alpha');
         $this->assertSame([], $this->manager->listInstalled());
-        $this->assertFileExists($marker);
+        $this->assertFileExists($path);
         $journal->close();
-        $this->assertFileDoesNotExist($marker);
+        $this->assertFileDoesNotExist($path);
     }
 
     public function testJournalWriteAndRecoveryUseTheConfiguredKeyFile(): void
     {
-        $dir = $this->recoveryJournalDir();
         $key = $this->root . '/custom-key.php';
+        $dir = OperationJournal::journalDir($key);
         $this->container['modMenuJournalKeyFile'] = $key;
         $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
         $this->manager->resolveAndActivate('Alpha', 'enable', '', []);
         $this->assertFileExists($key);
+        $this->assertDirectoryExists($dir);
+        $this->assertDirectoryDoesNotExist($this->recoveryJournalDir());
         $this->assertFileDoesNotExist($this->journalKeyFile());
 
         OperationJournal::begin($dir, ['Alpha'], $key);
@@ -1497,7 +1448,11 @@ class PluginManagerTest extends Base
     public function testUnsafeRecoveryDirectoryLeavesTheJournalAndPluginsUntouched(string $role, string $type): void
     {
         $dir = $this->journalInterruptedMove();
-        $path = $role === 'journal' ? $dir : $this->disabled;
+        $path = match ($role) {
+            'state' => dirname($dir),
+            'journal' => $dir,
+            'disabled' => $this->disabled,
+        };
         $original = $path;
         if ($type === 'foreign owner') {
             if (! function_exists('posix_geteuid') || posix_geteuid() !== 0 || ! @chown($path, 65534)) {
@@ -1508,7 +1463,11 @@ class PluginManagerTest extends Base
             rename($path, $original);
             $type === 'symlink' ? symlink($original, $path) : touch($path);
         }
-        $journalDir = $role === 'journal' ? $original : $dir;
+        $journalDir = match ($role) {
+            'state' => $original . '/journal',
+            'journal' => $original,
+            'disabled' => $dir,
+        };
         $before = scandir($journalDir);
 
         try {
@@ -1530,7 +1489,7 @@ class PluginManagerTest extends Base
 
     public static function unsafeRecoveryDirectories(): iterable
     {
-        foreach (['disabled', 'journal'] as $role) {
+        foreach (['disabled', 'state', 'journal'] as $role) {
             foreach (['symlink', 'file', 'foreign owner'] as $type) {
                 yield "$role $type" => [$role, $type];
             }
@@ -1548,7 +1507,7 @@ class PluginManagerTest extends Base
 
         $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted());
         $this->assertSame([], OperationJournal::pending($dir));
-        $this->assertFileExists($dir . '/' . $id . '.invalid');
+        $this->assertFileExists($dir . '/' . $id . '.invalid.php');
         $this->assertSame('keep', file_get_contents($obstruction));
         $this->assertDirectoryDoesNotExist($this->disabled . '/Alpha');
         $this->assertSame([], $this->manager->recoverInterrupted());
@@ -1615,11 +1574,13 @@ class PluginManagerTest extends Base
     public function testStrayTmpIsRemoved(): void
     {
         $dir = $this->recoveryJournalDir();
-        mkdir($dir, 0700);
-        $old = $dir . '/0123456789abcdef.json.tmp';
-        $recent = $dir . '/fedcba9876543210.json.tmp';
+        mkdir($dir, 0700, true);
+        $old = $dir . '/0123456789abcdef.php.tmp';
+        $recent = $dir . '/fedcba9876543210.php.tmp';
         touch($old, time() - 3601);
         touch($recent);
+        chmod($old, 0600);
+        chmod($recent, 0600);
 
         $this->assertSame([], $this->manager->recoverInterrupted());
         $this->assertFileDoesNotExist($old);
@@ -1628,14 +1589,13 @@ class PluginManagerTest extends Base
 
     public function testMigrationCloseFailureAfterSuccessfulUndoReportsCompleteRollback(): void
     {
-        $this->container['modMenuPrivateStateDir'] = $this->root . '/state';
-        $dir = OperationJournal::defaultDir($this->container);
+        $dir = $this->recoveryJournalDir();
         $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
         $this->seedPlugin($this->disabled, 'Harbor', '2.0.0');
         $manager = (new MigrationTestPluginManager($this->container))->setDirectories($this->active, $this->disabled);
         $manager->beforeEnable = static function () use ($dir): void {
             [$id] = OperationJournal::pending($dir);
-            unlink($dir . '/' . $id . '.json');
+            unlink($dir . '/' . $id . '.php');
             throw new ModMenuException('enable Harbor');
         };
         try {
@@ -1654,8 +1614,7 @@ class PluginManagerTest extends Base
     /** @dataProvider migrationOutcomes */
     public function testMigrationLeavesNoJournalBehind(bool $fail): void
     {
-        $this->container['modMenuPrivateStateDir'] = $this->root . '/state';
-        $dir = OperationJournal::defaultDir($this->container);
+        $dir = $this->recoveryJournalDir();
         $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
         $this->seedPlugin($this->disabled, 'Harbor', '2.0.0');
         $manager = (new MigrationTestPluginManager($this->container))->setDirectories($this->active, $this->disabled);
@@ -1700,7 +1659,7 @@ class PluginManagerTest extends Base
                 $this->fail('Expected archive metadata to stop migration.');
             } catch (ModMenuException $e) {
                 $this->assertStringStartsWith("Couldn't migrate ShadcnTheme to Harbor, so nothing changed.", $e->getMessage());
-                $this->assertSame(['.', '..', OperationJournal::KEY_FILE, 'OtherTheme', 'ShadcnTheme'], scandir($this->active));
+                $this->assertSame(['.', '..', 'OtherTheme', 'ShadcnTheme'], $this->activeEntriesWithoutJournalState());
                 $this->assertSame(['.', '..', 'Extra', 'Foundation'], scandir($this->disabled));
             }
         }
@@ -1750,14 +1709,14 @@ class PluginManagerTest extends Base
             }
         };
 
-        $before = [$manager->installedMap(), $this->activeEntriesWithoutJournalKey(), scandir($this->disabled)];
+        $before = [$manager->installedMap(), $this->activeEntriesWithoutJournalState(), scandir($this->disabled)];
         try {
             $manager->migrate('ShadcnTheme', $catalog, true);
             $this->fail('Expected failure at ' . $failure);
         } catch (ModMenuException $e) {
             $detail = $failure === 'download Harbor' ? "Couldn't install Harbor, so ShadcnTheme stays active. " : '';
             $this->assertSame("Couldn't migrate ShadcnTheme to Harbor, so nothing changed. " . $detail . $failure, $e->getMessage());
-            $this->assertSame($before, [$manager->installedMap(), $this->activeEntriesWithoutJournalKey(), scandir($this->disabled)]);
+            $this->assertSame($before, [$manager->installedMap(), $this->activeEntriesWithoutJournalState(), scandir($this->disabled)]);
         }
     }
 
@@ -1868,7 +1827,7 @@ class PluginManagerTest extends Base
         file_put_contents($this->disabled . '/ShadcnTheme', 'keep');
         $this->seedPlugin($this->active, '.modmenu-failed-Foundation', '0.9.0');
         file_put_contents($this->active . '/Foundation/original', 'preserve this file');
-        $before = [$this->manager->installedMap(), $this->activeEntriesWithoutJournalKey(), scandir($this->disabled)];
+        $before = [$this->manager->installedMap(), $this->activeEntriesWithoutJournalState(), scandir($this->disabled)];
 
         try {
             $this->manager->migrate('ShadcnTheme', [
@@ -1877,7 +1836,7 @@ class PluginManagerTest extends Base
             $this->fail('Expected disable to fail.');
         } catch (ModMenuException $e) {
             $this->assertStringContainsString(t('A copy of "%s" already exists at the destination.', 'ShadcnTheme'), $e->getMessage());
-            $this->assertSame($before, [$this->manager->installedMap(), $this->activeEntriesWithoutJournalKey(), scandir($this->disabled)]);
+            $this->assertSame($before, [$this->manager->installedMap(), $this->activeEntriesWithoutJournalState(), scandir($this->disabled)]);
             $this->assertSame('preserve this file', file_get_contents($this->active . '/Foundation/original'));
             $this->assertStringContainsString('0.9.0', file_get_contents($this->active . '/.modmenu-failed-Foundation/plugin.json'));
         }
@@ -1885,7 +1844,6 @@ class PluginManagerTest extends Base
 
     public function testMigratePreservesTheOriginalWhenTheSourceCannotBeMoved()
     {
-        $this->recoveryJournalDir();
         $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
         $this->seedPlugin($this->disabled, 'Harbor', '2.0.0');
         $before = $this->manager->installedMap();
@@ -2615,7 +2573,7 @@ class PluginManagerTest extends Base
             }
 
             if (OperationJournal::pending($dir) !== []) {
-                // Interrupt close before it can retire the open marker.
+                // Interrupt close before it can unlink the journal.
                 rename($dir, $savedDir);
             }
             throw new ModMenuException('Target download interrupted.');
@@ -3207,7 +3165,7 @@ class PluginManagerTest extends Base
         $before = $this->manager->installedMap();
 
         $this->manager->withPluginLocks(['Foundation'], function () use ($action, $url): void {
-            $journal = OperationJournal::begin($this->root . '/journal', ['Foundation'], $this->journalKeyFile());
+            $journal = OperationJournal::begin($this->recoveryJournalDir(), ['Foundation'], $this->journalKeyFile());
             try {
                 $this->manager->resolveDependencies([
                     ['plugin' => 'Foundation', 'action' => $action, 'download' => $url],

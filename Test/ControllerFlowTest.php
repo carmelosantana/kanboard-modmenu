@@ -714,10 +714,10 @@ class ControllerFlowTest extends Base
         $this->assertStringContainsString('enable Harbor', $this->flashes['failure']);
         $this->assertStringContainsString(t('Could not remove "%s". Its folder may be a bind mount or read-only.', 'Foundation'), $this->flashes['failure']);
         $this->assertTrue($manager->removalAttempted);
-        $pending = OperationJournal::pending(OperationJournal::defaultDir($this->container));
+        $pending = OperationJournal::pending($this->recoveryJournalDir());
         $this->assertCount(1, $pending);
         $this->assertEqualsCanonicalizing(
-            [...$activeBefore, OperationJournal::KEY_FILE, '.modmenu-journal-open-' . $pending[0] . '.php'],
+            [...$activeBefore, OperationJournal::KEY_FILE, OperationJournal::STATE_DIR],
             scandir($root . '/active')
         );
         $this->assertSame('disabled', $manager->installedMap()['Foundation']['status']);
@@ -726,15 +726,23 @@ class ControllerFlowTest extends Base
 
     // ── Installed tab: requirement states ─────────────────────────────────
 
+    private function journalKeyFile(): string
+    {
+        return $this->migrationFixtureRoot . '/active/' . OperationJournal::KEY_FILE;
+    }
+
+    private function recoveryJournalDir(): string
+    {
+        return OperationJournal::journalDir($this->journalKeyFile());
+    }
+
     private function interruptedChangeFixture(?PluginManager $manager = null): PluginManager
     {
         $manager = $this->migrationFixture(manager: $manager);
         $root = $this->migrationFixtureRoot;
-        $this->container['modMenuPrivateStateDir'] = $root . '/state';
-        mkdir($root . '/state', 0700);
         mkdir($root . '/disabled');
         rename($root . '/active/ShadcnTheme', $root . '/disabled/ShadcnTheme');
-        OperationJournal::begin(OperationJournal::defaultDir($this->container), ['ShadcnTheme'], $root . '/active/' . OperationJournal::KEY_FILE)
+        OperationJournal::begin($this->recoveryJournalDir(), ['ShadcnTheme'], $this->journalKeyFile())
             ->record(['op' => 'move', 'name' => 'ShadcnTheme', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
         return $manager;
     }
@@ -749,7 +757,7 @@ class ControllerFlowTest extends Base
         $controller->show();
 
         $this->assertSame('active', $manager->installedMap()['ShadcnTheme']['status']);
-        $this->assertSame([], OperationJournal::pending(OperationJournal::defaultDir($this->container)));
+        $this->assertSame([], OperationJournal::pending($this->recoveryJournalDir()));
         $this->assertContains('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes);
         // This request booted with the plugin set recovery just changed (a moved theme leaves its layout missing),
         // so it redirects and the next request renders the page and the flash.
@@ -762,8 +770,9 @@ class ControllerFlowTest extends Base
     public function testShowAfterARecoveryRedirectRendersEvenIfAnotherJournalRecovers(): void
     {
         $manager = $this->interruptedChangeFixture();
-        $damaged = OperationJournal::defaultDir($this->container) . '/0123456789abcdef';
-        file_put_contents($damaged . '.json', '{');
+        $damaged = $this->recoveryJournalDir() . '/0123456789abcdef';
+        file_put_contents($damaged . '.php', "<?php exit; ?>\n{");
+        chmod($damaged . '.php', 0600);
         $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET'], ['recovered' => '1']);
 
         $this->controller($manager)->show();
@@ -772,7 +781,7 @@ class ControllerFlowTest extends Base
         $this->assertCount(1, $this->bodies);
         $this->assertSame('active', $manager->installedMap()['ShadcnTheme']['status']);
         $this->assertStringContainsString('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes['failure']);
-        $this->assertFileExists($damaged . '.invalid');
+        $this->assertFileExists($damaged . '.invalid.php');
     }
 
     /** @dataProvider mixedRecoveryCases */
@@ -780,7 +789,7 @@ class ControllerFlowTest extends Base
     public function testGetRedirectsWhenRecoveryChangesPluginsAndAnotherJournalCannotRecover(string $action, string $other): void
     {
         $manager = $this->interruptedChangeFixture();
-        $dir = OperationJournal::defaultDir($this->container);
+        $dir = $this->recoveryJournalDir();
         $root = $this->migrationFixtureRoot;
         $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET']);
         $this->container['modMenuDirectoryDownloader'] = new ArchiveDownloader(
@@ -793,16 +802,18 @@ class ControllerFlowTest extends Base
         $controller = $this->controller($manager);
         if ($other === 'damaged') {
             $id = '0123456789abcdef';
-            file_put_contents($dir . '/' . $id . '.json', '{');
+            $path = $dir . '/' . $id . '.php';
+            file_put_contents($path, "<?php exit; ?>\n{");
+            chmod($path, 0600);
 
             $controller->$action();
 
-            $this->assertFileExists($dir . '/' . $id . '.invalid');
+            $this->assertFileExists($dir . '/' . $id . '.invalid.php');
             $this->assertStringContainsString('A damaged ModMenu journal was set aside: ' . $id, $this->flashes['failure']);
             $this->assertSame([], OperationJournal::pending($dir));
         } else {
             $before = OperationJournal::pending($dir);
-            OperationJournal::begin($dir, ['Foundation'], $root . '/active/' . OperationJournal::KEY_FILE);
+            OperationJournal::begin($dir, ['Foundation'], $this->journalKeyFile());
             $live = array_values(array_diff(OperationJournal::pending($dir), $before));
             $holder = (new PluginManager($this->container))->setDirectories($root . '/active', $root . '/disabled');
 
@@ -831,9 +842,9 @@ class ControllerFlowTest extends Base
     public function testShowWithOnlyADamagedJournalRendersWithoutRedirect(): void
     {
         $manager = $this->interruptedChangeFixture();
-        $dir = OperationJournal::defaultDir($this->container);
+        $dir = $this->recoveryJournalDir();
         [$id] = OperationJournal::pending($dir);
-        file_put_contents($dir . '/' . $id . '.json', '{');
+        file_put_contents($dir . '/' . $id . '.php', "<?php exit; ?>\n{");
         $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET']);
 
         $this->controller($manager)->show();
@@ -842,7 +853,7 @@ class ControllerFlowTest extends Base
         $this->assertCount(1, $this->bodies);
         $this->assertSame('disabled', $manager->installedMap()['ShadcnTheme']['status']);
         $this->assertContains('A damaged ModMenu journal was set aside: ' . $id, $this->flashes);
-        $this->assertFileExists($dir . '/' . $id . '.invalid');
+        $this->assertFileExists($dir . '/' . $id . '.invalid.php');
     }
 
     public function testShowRendersWithoutRedirectWhenRecoveryFails(): void
@@ -860,9 +871,9 @@ class ControllerFlowTest extends Base
     public function testShowWithNothingPendingRendersWithoutRedirect(): void
     {
         $manager = $this->interruptedChangeFixture();
-        $dir = OperationJournal::defaultDir($this->container);
+        $dir = $this->recoveryJournalDir();
         foreach (OperationJournal::pending($dir) as $id) {
-            unlink($dir . '/' . $id . '.json');
+            unlink($dir . '/' . $id . '.php');
         }
         $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET']);
 
@@ -876,7 +887,7 @@ class ControllerFlowTest extends Base
     public function testShowPreservesPendingFlashes(string $state, string $previousFailure, bool $expectFailure): void
     {
         $manager = $this->interruptedChangeFixture();
-        $dir = OperationJournal::defaultDir($this->container);
+        $dir = $this->recoveryJournalDir();
         [$id] = OperationJournal::pending($dir);
         $notice = match ($state) {
             'damaged' => 'A damaged ModMenu journal was set aside: ' . $id,
@@ -884,7 +895,7 @@ class ControllerFlowTest extends Base
             default => 'An interrupted ModMenu change was rolled back: ShadcnTheme.',
         };
         if ($state === 'damaged') {
-            file_put_contents($dir . '/' . $id . '.json', '{');
+            file_put_contents($dir . '/' . $id . '.php', "<?php exit; ?>\n{");
         } elseif ($state === 'blocked') {
             file_put_contents($this->migrationFixtureRoot . '/active/ShadcnTheme', 'keep');
         }
@@ -935,7 +946,7 @@ class ControllerFlowTest extends Base
 
         $this->controller($manager)->directory();
 
-        $this->assertSame([], OperationJournal::pending(OperationJournal::defaultDir($this->container)));
+        $this->assertSame([], OperationJournal::pending($this->recoveryJournalDir()));
         $this->assertContains('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes);
         $this->assertSame([], $this->bodies);
         $this->assertCount(1, $this->redirects);
@@ -952,7 +963,7 @@ class ControllerFlowTest extends Base
         $this->controller($manager)->disable();
 
         $this->assertSame('disabled', $manager->installedMap()['ShadcnTheme']['status']);
-        $this->assertSame([], OperationJournal::pending(OperationJournal::defaultDir($this->container)));
+        $this->assertSame([], OperationJournal::pending($this->recoveryJournalDir()));
         $this->assertStringContainsString('Plugin disabled.', $this->flashes['success']);
         $this->assertStringContainsString('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes['success']);
     }
@@ -962,7 +973,7 @@ class ControllerFlowTest extends Base
         $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
             ->onlyMethods(['renameDir', 'installFromUrl'])->getMock();
         $this->interruptedChangeFixture($manager);
-        $dir = OperationJournal::defaultDir($this->container);
+        $dir = $this->recoveryJournalDir();
         $before = OperationJournal::pending($dir);
         $canRecover = false;
         $manager->method('renameDir')->willReturnCallback(
@@ -999,7 +1010,7 @@ class ControllerFlowTest extends Base
             ->onlyMethods(['installFromFile'])->getMock();
         $this->interruptedChangeFixture($manager);
         $manager->expects($this->never())->method('installFromFile');
-        $dir = OperationJournal::defaultDir($this->container);
+        $dir = $this->recoveryJournalDir();
         $before = OperationJournal::pending($dir);
         $upload = $this->getMockBuilder(UploadController::class)->setConstructorArgs([$this->container])
             ->onlyMethods(['manager'])->getMock();
@@ -1031,7 +1042,7 @@ class ControllerFlowTest extends Base
         $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
             ->onlyMethods(['installFromFile'])->getMock();
         $this->interruptedChangeFixture($manager);
-        $dir = OperationJournal::defaultDir($this->container);
+        $dir = $this->recoveryJournalDir();
         $controller = $this->getMockBuilder(UploadController::class)->setConstructorArgs([$this->container])
             ->onlyMethods(['manager'])->getMock();
         $controller->method('manager')->willReturn($manager);
@@ -1074,7 +1085,7 @@ class ControllerFlowTest extends Base
             $this->fail('Expected an invalid CSRF token to block the request.');
         } catch (AccessForbiddenException) {
             $this->assertSame('disabled', $manager->installedMap()['ShadcnTheme']['status']);
-            $this->assertCount(1, OperationJournal::pending(OperationJournal::defaultDir($this->container)));
+            $this->assertCount(1, OperationJournal::pending($this->recoveryJournalDir()));
             $this->assertSame([], $this->flashes);
         }
     }
