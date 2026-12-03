@@ -27,6 +27,7 @@ class ModMenuController extends BaseController
 {
     private string $recoveryNotice = '';
     private bool $recoveryFailed = false;
+    private bool $recoveryChanged = false;
 
     private function requireAdmin(): void
     {
@@ -55,8 +56,22 @@ class ModMenuController extends BaseController
             $this->recoveryNotice = trim($success . ' ' . $failure . ' ' . implode(' ', $messages));
             $this->recoveryFailed = $blocked !== '' || ($recovery['status'] ?? null) === 'failed' || $failure !== '';
             $this->flashResult('', false);
+            $this->recoveryChanged = ($recovery['status'] ?? 'complete') === 'complete';
         }
         return $blocked === '';
+    }
+
+    /**
+     * This request booted with the plugin set a finished recovery just changed (a moved theme leaves its
+     * layout missing), so send the browser back once; the next request renders the page and the flash.
+     */
+    private function redirectAfterRecovery(string $action): bool
+    {
+        if (! $this->recoveryChanged || $this->request->getStringParam('recovered') === '1') {
+            return false;
+        }
+        $this->response->redirect($this->helper->url->to('ModMenuController', $action, ['plugin' => 'ModMenu', 'recovered' => 1]));
+        return true;
     }
 
     private function recoverBeforeChange(?PluginManager $manager = null): bool
@@ -101,6 +116,9 @@ class ModMenuController extends BaseController
         $this->requireAdmin();
         $manager = $this->manager();
         $this->recoverAndFlash($manager);
+        if ($this->redirectAfterRecovery('show')) {
+            return;
+        }
 
         // Classify each installed plugin's deps against install state only
         // (empty catalog → no network on the Installed tab; the Install/Enable
@@ -159,6 +177,9 @@ class ModMenuController extends BaseController
         $this->requireAdmin();
         $manager = $this->manager();
         $this->recoverAndFlash($manager);
+        if ($this->redirectAfterRecovery('directory')) {
+            return;
+        }
         $result = (new DirectoryClient($this->container))->fetchAll();
 
         // Show declared conflicts and replacements alongside active conflicts.

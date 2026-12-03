@@ -745,6 +745,51 @@ class ControllerFlowTest extends Base
         $this->assertSame('active', $manager->installedMap()['ShadcnTheme']['status']);
         $this->assertSame([], OperationJournal::pending(OperationJournal::defaultDir($this->container)));
         $this->assertContains('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes);
+        // This request booted with the plugin set recovery just changed (a moved theme leaves its layout missing),
+        // so it redirects and the next request renders the page and the flash.
+        $this->assertSame([], $this->bodies);
+        $this->assertCount(1, $this->redirects);
+        $this->assertStringContainsString('action=show', $this->redirects[0]);
+        $this->assertStringContainsString('recovered=1', $this->redirects[0]);
+    }
+
+    public function testShowAfterARecoveryRedirectRendersEvenIfAnotherJournalRecovers(): void
+    {
+        $manager = $this->interruptedChangeFixture();
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET'], ['recovered' => '1']);
+
+        $this->controller($manager)->show();
+
+        $this->assertSame([], $this->redirects);
+        $this->assertCount(1, $this->bodies);
+        $this->assertContains('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes);
+    }
+
+    public function testShowRendersWithoutRedirectWhenRecoveryFails(): void
+    {
+        $manager = $this->interruptedChangeFixture();
+        file_put_contents($this->migrationFixtureRoot . '/active/ShadcnTheme', 'keep');
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET']);
+
+        $this->controller($manager)->show();
+
+        $this->assertSame([], $this->redirects);
+        $this->assertCount(1, $this->bodies);
+    }
+
+    public function testShowWithNothingPendingRendersWithoutRedirect(): void
+    {
+        $manager = $this->interruptedChangeFixture();
+        $dir = OperationJournal::defaultDir($this->container);
+        foreach (OperationJournal::pending($dir) as $id) {
+            unlink($dir . '/' . $id . '.json');
+        }
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET']);
+
+        $this->controller($manager)->show();
+
+        $this->assertSame([], $this->redirects);
+        $this->assertCount(1, $this->bodies);
     }
 
     /** @dataProvider recoveryFlashCases */
@@ -772,6 +817,11 @@ class ControllerFlowTest extends Base
         $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET']);
 
         $this->controller($manager)->show();
+        if ($this->redirects !== []) {
+            // A recovery that finished redirects; the flash renders on the next request.
+            $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET'], ['recovered' => '1']);
+            $this->controller($manager)->show();
+        }
 
         $class = $expectFailure ? 'alert-error' : 'alert-success';
         $this->assertSame(1, preg_match('/<div class="alert ' . $class . '[^"]*">([^<]+)<\/div>/', $this->bodies[0], $alert));
@@ -807,6 +857,10 @@ class ControllerFlowTest extends Base
 
         $this->assertSame([], OperationJournal::pending(OperationJournal::defaultDir($this->container)));
         $this->assertContains('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes);
+        $this->assertSame([], $this->bodies);
+        $this->assertCount(1, $this->redirects);
+        $this->assertStringContainsString('action=directory', $this->redirects[0]);
+        $this->assertStringContainsString('recovered=1', $this->redirects[0]);
     }
 
     public function testPostActionRecoversFirst(): void

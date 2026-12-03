@@ -61,7 +61,7 @@ final class OperationJournal
 
     public function isCommitted(): bool
     {
-        return ($this->steps[array_key_last($this->steps)]['op'] ?? null) === 'commit';
+        return $this->steps !== [] && ($this->steps[array_key_last($this->steps)]['op'] ?? null) === 'commit';
     }
 
     public function close(): void
