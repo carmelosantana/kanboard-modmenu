@@ -4,6 +4,7 @@ require_once 'tests/units/Base.php';
 
 use KanboardTests\units\Base;
 use Kanboard\Plugin\ModMenu\Model\ArchiveDownloader;
+use Kanboard\Plugin\ModMenu\Model\OperationJournal;
 use Kanboard\Plugin\ModMenu\Model\PluginArchive;
 use Kanboard\Plugin\ModMenu\Model\PluginManager;
 use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
@@ -12,6 +13,14 @@ class MigrationTestPluginManager extends PluginManager
 {
     public ?Closure $beforeEnable = null;
     public ?Closure $beforeDisable = null;
+    public ?Closure $onJournalRecorded = null;
+
+    protected function journalRecorded(array $step): void
+    {
+        if ($this->onJournalRecorded !== null) {
+            ($this->onJournalRecorded)($step);
+        }
+    }
 
     public function enable(string $name): void
     {
@@ -860,6 +869,74 @@ class PluginManagerTest extends Base
             array_values(array_diff($events, ['check conflicts'])));
         $this->assertFileExists($this->active . '/Harbor/Plugin.php');
         $this->assertFileExists($this->disabled . '/ShadcnTheme/Plugin.php');
+    }
+
+    public function testRecordIsWrittenBeforeEachStep(): void
+    {
+        $this->container['modMenuPrivateStateDir'] = $this->root . '/state';
+        $dir = OperationJournal::defaultDir($this->container);
+        $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
+        $this->seedPlugin($this->disabled, 'Foundation', '1.0.0');
+        $requires = [['plugin' => 'Foundation']];
+        $zip = $this->makeZip('Harbor', '2.0.0', null, ['requires' => $requires]);
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $downloader->method('download')->willReturn($zip);
+        $manager = (new MigrationTestPluginManager($this->container))
+            ->setDirectories($this->active, $this->disabled)->setArchiveDownloader($downloader);
+        $paths = ['active' => $this->active, 'disabled' => $this->disabled];
+        $recorded = [];
+        $manager->onJournalRecorded = function (array $step) use ($dir, $paths, &$recorded): void {
+            $ids = OperationJournal::pending($dir);
+            $this->assertCount(1, $ids);
+            $journal = OperationJournal::load($dir, $ids[0]);
+            $this->assertEqualsCanonicalizing(['ShadcnTheme', 'Harbor', 'Foundation'], $journal->locks);
+            $recorded[] = $step;
+            $this->assertSame($recorded, $journal->steps());
+
+            $name = $step['name'];
+            if ($step['op'] === 'remove_copy') {
+                $this->assertDirectoryDoesNotExist($paths[$step['role']] . '/' . $name);
+            } elseif ($step['op'] === 'move') {
+                $this->assertDirectoryDoesNotExist($paths[$step['from']] . '/' . $name);
+                $this->assertDirectoryExists($paths[$step['to']] . '/' . $name);
+            }
+        };
+
+        $catalog = ['Harbor' => ['download' => 'https://x/harbor.zip', 'sha256' => hash_file('sha256', $zip), 'requires' => $requires]];
+        $this->assertSame('Harbor', $manager->migrate('ShadcnTheme', $catalog, true));
+        $this->assertSame([
+            ['op' => 'remove_copy', 'name' => 'Harbor', 'role' => 'disabled', 'activated' => false],
+            ['op' => 'move', 'name' => 'Foundation', 'from' => 'active', 'to' => 'disabled'],
+            ['op' => 'move', 'name' => 'ShadcnTheme', 'from' => 'disabled', 'to' => 'active'],
+            ['op' => 'move', 'name' => 'Harbor', 'from' => 'active', 'to' => 'disabled'],
+        ], $recorded);
+    }
+
+    /** @dataProvider migrationOutcomes */
+    public function testMigrationLeavesNoJournalBehind(bool $fail): void
+    {
+        $this->container['modMenuPrivateStateDir'] = $this->root . '/state';
+        $dir = OperationJournal::defaultDir($this->container);
+        $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
+        $this->seedPlugin($this->disabled, 'Harbor', '2.0.0');
+        $manager = (new MigrationTestPluginManager($this->container))->setDirectories($this->active, $this->disabled);
+        $manager->beforeEnable = function () use ($dir, $fail): void {
+            $this->assertCount(1, OperationJournal::pending($dir));
+            if ($fail) {
+                throw new ModMenuException('enable Harbor');
+            }
+        };
+
+        try {
+            $this->assertSame('Harbor', $manager->migrate('ShadcnTheme', []));
+            $this->assertFalse($fail);
+        } catch (ModMenuException $e) {
+            $this->assertTrue($fail, $e->getMessage());
+            $this->assertSame("Couldn't migrate ShadcnTheme to Harbor, so nothing changed. enable Harbor", $e->getMessage());
+            $this->assertDirectoryExists($this->active . '/ShadcnTheme');
+            $this->assertDirectoryExists($this->disabled . '/Harbor');
+        }
+        $this->assertSame([], OperationJournal::pending($dir));
     }
 
     public function testMigrateRejectsUncoveredArchiveMetadataBeforeResolvingDependencies()
@@ -1953,18 +2030,22 @@ class PluginManagerTest extends Base
         $this->stubDownloads([$url => $this->makeZip('Foundation', '2.0.0')]);
         $this->manager->setCatalog(['Foundation' => ['download' => $url, 'sha256' => str_repeat('0', 64)]]);
         $before = $this->manager->installedMap();
-        $journal = [];
 
-        try {
-            $this->manager->resolveDependencies([
-                ['plugin' => 'Foundation', 'action' => $action, 'download' => $url],
-            ], $journal);
-            $this->fail('Expected a checksum mismatch on the dependency.');
-        } catch (ModMenuException $e) {
-            $this->assertSame('The downloaded archive does not match the checksum in the directory. Nothing was installed.', $e->getMessage());
-        }
+        $this->manager->withPluginLocks(['Foundation'], function () use ($action, $url): void {
+            $journal = OperationJournal::begin($this->root . '/journal', ['Foundation']);
+            try {
+                $this->manager->resolveDependencies([
+                    ['plugin' => 'Foundation', 'action' => $action, 'download' => $url],
+                ], $journal);
+                $this->fail('Expected a checksum mismatch on the dependency.');
+            } catch (ModMenuException $e) {
+                $this->assertSame('The downloaded archive does not match the checksum in the directory. Nothing was installed.', $e->getMessage());
+                $this->assertSame([], $journal->steps());
+            } finally {
+                $journal->close();
+            }
+        });
         $this->assertSame($before, $this->manager->installedMap());
-        $this->assertSame([], $journal);
     }
 
     public static function journalledDependencyDownloads(): array

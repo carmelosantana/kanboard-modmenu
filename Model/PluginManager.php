@@ -312,16 +312,16 @@ class PluginManager extends Base
 
         $this->catalog = $catalog;
         $before = $this->installedMap();
-        $journal = [];
+        $lockNames = [];
+        foreach ([$old, $successor, ...self::planPlugins($check['plan'])] as $name) {
+            $lockNames[PluginName::key($name)] ??= $name;
+        }
+        $journal = OperationJournal::begin(OperationJournal::defaultDir($this->container), array_values($lockNames));
         try {
             $disabled = $this->disabledDir();
-            if (! is_dir($disabled) && @mkdir($disabled, 0755, true)) {
-                $journal[] = [static function () use ($disabled): void {
-                    // A different plugin operation may now be using this directory.
-                    if (scandir($disabled) === ['.', '..'] && ! @rmdir($disabled)) {
-                        throw new ModMenuException(t('Could not remove the target directory.'));
-                    }
-                }, null];
+            if (! is_dir($disabled)) {
+                $this->recordStep($journal, ['op' => 'rmdir_if_empty', 'role' => 'disabled']);
+                @mkdir($disabled, 0755, true);
             }
             if ($check['install']) {
                 try {
@@ -344,19 +344,27 @@ class PluginManager extends Base
             }
 
             if ($before[$old]['status'] === 'active') {
+                $this->recordStep($journal, ['op' => 'move', 'name' => $old, 'from' => 'disabled', 'to' => 'active']);
                 $this->disable($old, $successor);
-                $journal[] = [fn () => $this->move($old, $this->disabledDir(), $this->activeDir()), null];
             }
             if (($before[$successor]['status'] ?? 'disabled') === 'disabled') {
+                $this->recordStep($journal, ['op' => 'move', 'name' => $successor, 'from' => 'active', 'to' => 'disabled']);
                 $this->enable($successor);
             }
         } catch (\Throwable $e) {
             $errors = [$e->getMessage()];
-            foreach (array_reverse($journal) as [$undo]) {
+            foreach (array_reverse($journal->steps()) as $step) {
                 try {
-                    $undo();
+                    $this->undoStep($step);
                 } catch (\Throwable $rollbackError) {
                     $errors[] = $rollbackError->getMessage();
+                }
+            }
+            if (count($errors) === 1) {
+                try {
+                    $journal->close();
+                } catch (\Throwable $closeError) {
+                    $errors[] = $closeError->getMessage();
                 }
             }
             $message = count($errors) === 1
@@ -365,29 +373,76 @@ class PluginManager extends Base
             throw new ModMenuException($message . ' ' . implode(' ', $errors), 0, $e);
         }
 
-        foreach ($journal as [, $finish]) {
-            if ($finish !== null) {
-                $finish();
+        $swap = new PluginSwap($this->activeDir());
+        foreach ($journal->steps() as $step) {
+            if ($step['op'] === 'finalize') {
+                $swap->finalize($step['name'], $step['version']);
             }
         }
+        $journal->close();
     }
 
-    private function installForMigration(string $url, string $name, array &$journal, bool $activate = false): void
+    private function installForMigration(string $url, string $name, OperationJournal $journal, bool $activate = false): void
     {
-        $this->downloadAndInstall($url, $name, true);
-        $disabled = $this->disabledDir();
-        $path = $disabled . '/' . $name;
-        $activated = false;
-        $journal[] = [function () use ($name, $disabled, $path, &$activated): void {
-            if ($activated) {
-                $this->move($name, $this->activeDir(), $disabled);
-            }
-            $this->removePluginCopy($name, $path);
-        }, null];
+        $index = count($journal->steps());
+        $this->downloadAndInstall($url, $name, true, $journal);
 
         if ($activate) {
             $this->enable($name);
-            $activated = true;
+            $step = $journal->steps()[$index];
+            $step['activated'] = true;
+            $journal->update($index, $step);
+        }
+    }
+
+    private function recordStep(OperationJournal $journal, array $step): void
+    {
+        $journal->record($step);
+        $this->journalRecorded($step);
+    }
+
+    /** Test seam after an undo record is durable and before changing the plugin folders. */
+    protected function journalRecorded(array $step): void
+    {
+    }
+
+    private function undoStep(array $step): void
+    {
+        $dirs = ['active' => $this->activeDir(), 'disabled' => $this->disabledDir()];
+        clearstatcache(true);
+        switch ($step['op']) {
+            case 'rmdir_if_empty':
+                $dir = $dirs[$step['role']];
+                if (is_dir($dir) && @scandir($dir) === ['.', '..'] && ! @rmdir($dir) && is_dir($dir)) {
+                    throw new ModMenuException(t('Could not remove the target directory.'));
+                }
+                return;
+            case 'remove_copy':
+                $name = $step['name'];
+                $dir = $dirs[$step['role']];
+                $path = $dir . '/' . $name;
+                // The worker can stop after enabling the copy but before updating the record.
+                if ($step['role'] === 'disabled' && is_dir($dirs['active'] . '/' . $name)
+                    && ($step['activated'] || ! file_exists($path))) {
+                    $this->move($name, $dirs['active'], $dir);
+                }
+                if (file_exists($path) || is_link($path)) {
+                    $this->removePluginCopy($name, $path);
+                }
+                return;
+            case 'restore_previous':
+                $this->rollbackMigrationUpdate($step['name'], $step['parked']);
+                return;
+            case 'move':
+                $name = $step['name'];
+                $from = $dirs[$step['from']];
+                $to = $dirs[$step['to']];
+                if (! is_dir($to . '/' . $name)) {
+                    $this->move($name, $from, $to);
+                }
+                return;
+            case 'finalize':
+                return;
         }
     }
 
@@ -489,7 +544,7 @@ class PluginManager extends Base
         return $this->downloadAndInstall($url, $expectedName, $installDisabled);
     }
 
-    private function downloadAndInstall(string $url, ?string $expectedName, bool $installDisabled, ?array &$journal = null): string
+    private function downloadAndInstall(string $url, ?string $expectedName, bool $installDisabled, ?OperationJournal $journal = null): string
     {
         $this->guard()->assertCanStart();
         $doc = $this->privateState()->read();
@@ -670,7 +725,7 @@ class PluginManager extends Base
      * install. ModMenu itself must be newer than the installed copy, and keeps
      * its previous copy until the new version has loaded (Plugin::initialize).
      */
-    private function installArchive(string $zipPath, ?string $expectedName = null, bool $installDisabled = false, ?array &$journal = null, ?array $entry = null): string
+    private function installArchive(string $zipPath, ?string $expectedName = null, bool $installDisabled = false, ?OperationJournal $journal = null, ?array $entry = null): string
     {
         $archive = new PluginArchive($this->container);
         $name = $archive->inspect($zipPath);
@@ -683,7 +738,7 @@ class PluginManager extends Base
 
         $lock = $this->acquirePluginLock($name);
         try {
-            $this->guard()->underCatalog(function (array $doc) use ($archive, $zipPath, $name, $installDisabled, &$journal, $entry): void {
+            $this->guard()->underCatalog(function (array $doc) use ($archive, $zipPath, $name, $installDisabled, $journal, $entry): void {
                 $this->assertSourceAllowed($name, $entry, $doc);
                 $this->assertInstallDestinations($name, $installDisabled);
                 $destination = $this->activeDir();
@@ -697,7 +752,7 @@ class PluginManager extends Base
 
                 $swap = new PluginSwap($destination);
                 $previous = $swap->previousDir($name);
-                if ($journal !== null && (file_exists($previous) || is_link($previous))) {
+                if (! $installDisabled && $journal !== null && (file_exists($previous) || is_link($previous))) {
                     throw new ModMenuException(t('The previous copy of "%s" is still pending. Finish that update first.', $name));
                 }
                 $staging = $swap->createStaging();
@@ -714,17 +769,20 @@ class PluginManager extends Base
                     $this->bind($name, self::privateSourceOf($entry));
                     $this->beforeCommit($name);
                     if ($installDisabled) {
+                        if ($journal !== null) {
+                            $this->recordStep($journal, ['op' => 'remove_copy', 'name' => $name, 'role' => 'disabled', 'activated' => false]);
+                        }
                         if (! @rename($staged, $destination . '/' . $name)) {
                             throw new ModMenuException(t('Could not move the new %s into place.', $name));
                         }
                     } else {
-                        $swap->swap($staged, $name, $isSelf || $journal !== null);
                         if ($journal !== null) {
-                            $journal[] = [
-                                fn () => $this->rollbackMigrationUpdate($name, $previous),
-                                $isSelf ? null : static fn () => $swap->finalize($name, $version),
-                            ];
+                            $this->recordStep($journal, ['op' => 'restore_previous', 'name' => $name, 'parked' => bin2hex(random_bytes(8))]);
+                            if (! $isSelf) {
+                                $this->recordStep($journal, ['op' => 'finalize', 'name' => $name, 'version' => $version]);
+                            }
                         }
+                        $swap->swap($staged, $name, $isSelf || $journal !== null);
                     }
                 } finally {
                     PluginSwap::removeTree($staging);
@@ -760,25 +818,30 @@ class PluginManager extends Base
     {
     }
 
-    private function rollbackMigrationUpdate(string $name, string $previous): void
+    private function rollbackMigrationUpdate(string $name, ?string $suffix): void
     {
-        $parked = $this->disabledDir() . '/.modmenu-migration-' . bin2hex(random_bytes(8));
-        if (! @mkdir($parked, 0755)) {
-            throw new ModMenuException(t('Could not create the target directory.'));
-        }
-        try {
-            $this->move($name, $this->activeDir(), $parked);
-        } catch (\Throwable $e) {
-            @rmdir($parked);
-            throw $e;
-        }
-
+        $previous = (new PluginSwap($this->activeDir()))->previousDir($name);
         $target = $this->activeDir() . '/' . $name;
-        if (! @rename($previous, $target)) {
+        $suffix ??= substr(hash('sha256', $name), 0, 16);
+        $parked = $this->disabledDir() . '/.modmenu-migration-' . $suffix;
+
+        if (is_dir($previous)) {
+            if (is_dir($target)) {
+                if (is_link($parked)) {
+                    throw new ModMenuException(t('Could not create the target directory.'));
+                }
+                $this->move($name, $this->activeDir(), $parked);
+            }
+            if (! @rename($previous, $target)) {
+                throw new ModMenuException(t('Could not restore the previous version of %s.', $name));
+            }
+            PluginSwap::invalidateOpcache($target);
+        } elseif (! is_dir($target)) {
             throw new ModMenuException(t('Could not restore the previous version of %s.', $name));
         }
-        PluginSwap::invalidateOpcache($target);
-        $this->removePluginCopy($name, $parked);
+        if (file_exists($parked) || is_link($parked)) {
+            $this->removePluginCopy($name, $parked);
+        }
     }
 
     private function withPluginLock(string $name, callable $operation): void
@@ -1743,7 +1806,7 @@ class PluginManager extends Base
         }));
     }
 
-    public function resolveDependencies(array $plan, ?array &$journal = null): void
+    public function resolveDependencies(array $plan, ?OperationJournal $journal = null): void
     {
         foreach ($plan as $step) {
             if (($step['action'] ?? '') === 'unresolvable') {
@@ -1761,11 +1824,10 @@ class PluginManager extends Base
                     $this->installForMigration((string) $step['download'], $name, $journal, true);
                     break;
                 case 'enable':
-                    $this->enable($name);
                     if ($journal !== null) {
-                        // Undo only our own activation, regardless of current dependency checks.
-                        $journal[] = [fn () => $this->move($name, $this->activeDir(), $this->disabledDir()), null];
+                        $this->recordStep($journal, ['op' => 'move', 'name' => $name, 'from' => 'active', 'to' => 'disabled']);
                     }
+                    $this->enable($name);
                     break;
                 case 'update':
                     if ($journal === null) {
