@@ -714,7 +714,12 @@ class ControllerFlowTest extends Base
         $this->assertStringContainsString('enable Harbor', $this->flashes['failure']);
         $this->assertStringContainsString(t('Could not remove "%s". Its folder may be a bind mount or read-only.', 'Foundation'), $this->flashes['failure']);
         $this->assertTrue($manager->removalAttempted);
-        $this->assertSame($activeBefore, array_values(array_diff(scandir($root . '/active'), [OperationJournal::KEY_FILE])));
+        $pending = OperationJournal::pending(OperationJournal::defaultDir($this->container));
+        $this->assertCount(1, $pending);
+        $this->assertEqualsCanonicalizing(
+            [...$activeBefore, OperationJournal::KEY_FILE, '.modmenu-journal-open-' . $pending[0] . '.php'],
+            scandir($root . '/active')
+        );
         $this->assertSame('disabled', $manager->installedMap()['Foundation']['status']);
         $this->assertDirectoryExists($root . '/disabled/Harbor');
     }

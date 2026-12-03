@@ -1,17 +1,34 @@
 <?php
 
+namespace Kanboard\Plugin\ModMenu\Model;
+
+use FilesystemIterator;
 use Kanboard\Plugin\ModMenu\Exception\JournalDamaged;
 use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
-use Kanboard\Plugin\ModMenu\Model\OperationJournal;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Pimple\Container;
+use Throwable;
+
+function link(string $target, string $link): bool
+{
+    return OperationJournalTest::$failLink ? false : \link($target, $link);
+}
+
+function usleep(int $microseconds): void
+{
+    if (OperationJournalTest::$onKeyRetry !== null) {
+        (OperationJournalTest::$onKeyRetry)();
+    }
+    \usleep($microseconds);
+}
 
 class OperationJournalTest extends TestCase
 {
     private const FIXTURE_KEY = '0123456789abcdef0123456789abcdef';
     private const KEY_GUARD = "<?php exit; ?>\n";
     private const ID = '0123456789abcdef';
+    private const NONCE = '0123456789abcdef0123456789abcdef';
     private const LOCKS = ['Legacy', 'Successor'];
     private const REMOVE = ['op' => 'remove_copy', 'name' => 'Successor', 'role' => 'disabled', 'activated' => false];
     private const COMMIT = ['op' => 'commit'];
@@ -19,6 +36,9 @@ class OperationJournalTest extends TestCase
     private string $root;
     private string $dir;
     private string $keyFile;
+
+    public static bool $failLink = false;
+    public static ?\Closure $onKeyRetry = null;
 
     protected function setUp(): void
     {
@@ -30,6 +50,8 @@ class OperationJournalTest extends TestCase
 
     protected function tearDown(): void
     {
+        self::$failLink = false;
+        self::$onKeyRetry = null;
         if (is_dir($this->dir)) {
             foreach (new FilesystemIterator($this->dir) as $entry) {
                 unlink($entry->getPathname());
@@ -61,7 +83,7 @@ class OperationJournalTest extends TestCase
         [$id] = $ids;
         $this->assertMatchesRegularExpression('/\A[0-9a-f]{16}\z/', $id);
         $this->assertJsonStringEqualsJsonString(
-            self::document($id, [], key: $this->readFixtureKey()),
+            self::document($id, [], key: $this->readFixtureKey(), nonce: $this->readFixtureNonce($id)),
             file_get_contents($this->dir.'/'.$id.'.json')
         );
 
@@ -88,6 +110,7 @@ class OperationJournalTest extends TestCase
 
         $reloaded->close();
         $this->assertFileDoesNotExist($this->dir.'/'.$id.'.json');
+        $this->assertFileDoesNotExist($this->markerFile($id));
         $this->assertSame([], OperationJournal::pending($this->dir));
     }
 
@@ -100,7 +123,10 @@ class OperationJournalTest extends TestCase
         $old = fopen($file, 'rb');
         try {
             $journal->record(self::REMOVE);
-            $this->assertJsonStringEqualsJsonString(self::document($id, [], key: $this->readFixtureKey()), stream_get_contents($old));
+            $this->assertJsonStringEqualsJsonString(
+                self::document($id, [], key: $this->readFixtureKey(), nonce: $this->readFixtureNonce($id)),
+                stream_get_contents($old)
+            );
         } finally {
             fclose($old);
         }
@@ -138,6 +164,9 @@ class OperationJournalTest extends TestCase
         // Mutations: drop a schema, name, lock, id, role or file mode check and its fixture loads.
         mkdir($this->dir, 0700);
         $this->writeFixtureKey();
+        $marker = $this->markerFile($id);
+        file_put_contents($marker, self::KEY_GUARD.self::NONCE);
+        chmod($marker, 0600);
         if ($json !== null) {
             $file = $this->dir.'/'.$id.'.json';
             file_put_contents($file, $json);
@@ -156,8 +185,12 @@ class OperationJournalTest extends TestCase
         yield 'owner read-only file' => [$id, self::document($id, []), 0400];
         yield 'bad JSON' => [$id, '{'];
         yield 'wrong schema version' => [$id, self::document($id, [], ['v' => 1])];
-        yield 'string schema version' => [$id, self::document($id, [], ['v' => '2'])];
+        $legacy = ['v' => 2, 'id' => $id, 'locks' => self::LOCKS, 'steps' => []];
+        $legacy['mac'] = hash_hmac('sha256', json_encode($legacy, JSON_THROW_ON_ERROR), self::FIXTURE_KEY);
+        yield 'signed v2 without a nonce' => [$id, json_encode($legacy, JSON_THROW_ON_ERROR)];
+        yield 'string schema version' => [$id, self::document($id, [], ['v' => '3'])];
         yield 'unknown document field' => [$id, self::document($id, [], ['url' => '/tmp/foreign'])];
+        yield 'absolute nonce' => [$id, self::document($id, [], ['nonce' => '/tmp/foreign'])];
         yield 'non-hex filename' => ['nonhex', self::document('nonhex', [])];
         yield 'absolute document id' => [$id, self::document('/tmp/foreign', [])];
         yield 'mismatched id' => [$id, self::document('fedcba9876543210', [])];
@@ -252,6 +285,7 @@ class OperationJournalTest extends TestCase
             $this->assertSame(0700, fileperms($this->dir) & 0777);
             $this->assertSame(0600, fileperms($this->keyFile) & 07777);
             [$id] = OperationJournal::pending($this->dir);
+            $this->assertSame(0600, fileperms($this->markerFile($id)) & 07777);
             $file = $this->dir.'/'.$id.'.json';
             $this->assertSame(0600, fileperms($file) & 0777);
             $journal->record(self::REMOVE);
@@ -269,6 +303,110 @@ class OperationJournalTest extends TestCase
         $contents = file_get_contents($this->keyFile);
         $this->assertStringStartsWith(self::KEY_GUARD, $contents);
         $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', substr($contents, strlen(self::KEY_GUARD)));
+    }
+
+    public function testOpenMarkerHasAnExactPhpGuardAndJournalNonce(): void
+    {
+        // Mutations: omit marker creation, guard, or the nonce in the document.
+        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        [$id] = OperationJournal::pending($this->dir);
+        $document = json_decode(file_get_contents($this->dir.'/'.$id.'.json'), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertMatchesRegularExpression('/\A[0-9a-f]{32}\z/', $document['nonce'] ?? '');
+        $this->assertSame(self::KEY_GUARD.$document['nonce'], file_get_contents($this->markerFile($id)));
+    }
+
+    /** @dataProvider unsafeMarkers */
+    #[DataProvider('unsafeMarkers')]
+    public function testLoadRejectsUnsafeOrMismatchedOpenMarkers(string $case): void
+    {
+        // Mutation: trust the signed journal without checking the guarded marker.
+        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        [$id] = OperationJournal::pending($this->dir);
+        $marker = $this->markerFile($id);
+        $this->assertFileExists($marker);
+        switch ($case) {
+            case 'missing':
+                unlink($marker);
+                break;
+            case 'symlink':
+                rename($marker, $marker.'.target');
+                symlink($marker.'.target', $marker);
+                break;
+            case 'wrong mode':
+                chmod($marker, 0644);
+                break;
+            case 'wrong nonce':
+                $contents = file_get_contents($marker);
+                $last = substr($contents, -1) === '0' ? '1' : '0';
+                file_put_contents($marker, substr($contents, 0, -1).$last);
+                break;
+        }
+
+        $this->expectException(JournalDamaged::class);
+        OperationJournal::load($this->dir, $id, $this->keyFile);
+    }
+
+    public static function unsafeMarkers(): iterable
+    {
+        foreach (['missing', 'symlink', 'wrong mode', 'wrong nonce'] as $case) {
+            yield $case => [$case];
+        }
+    }
+
+    public function testNonceIsCoveredByTheMac(): void
+    {
+        // Mutation: match the marker but exclude the nonce from the MAC.
+        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        [$id] = OperationJournal::pending($this->dir);
+        $path = $this->dir.'/'.$id.'.json';
+        $document = json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertArrayHasKey('nonce', $document);
+        $last = substr($document['nonce'], -1) === '0' ? '1' : '0';
+        $document['nonce'] = substr($document['nonce'], 0, -1).$last;
+        file_put_contents($path, json_encode($document, JSON_THROW_ON_ERROR));
+        file_put_contents($this->markerFile($id), self::KEY_GUARD.$document['nonce']);
+
+        $this->expectException(JournalDamaged::class);
+        OperationJournal::load($this->dir, $id, $this->keyFile);
+    }
+
+    public function testOversizeJournalIsDamaged(): void
+    {
+        // Mutation: let JSON decoding accept arbitrarily large files.
+        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        [$id] = OperationJournal::pending($this->dir);
+        file_put_contents($this->dir.'/'.$id.'.json', str_repeat(' ', 256 * 1024), FILE_APPEND);
+
+        $this->expectException(JournalDamaged::class);
+        OperationJournal::load($this->dir, $id, $this->keyFile);
+    }
+
+    public function testBeginReportsAnUnsafeExistingKey(): void
+    {
+        // Mutation: report an existing unsafe key as a creation failure.
+        $this->writeFixtureKey();
+        chmod($this->keyFile, 0644);
+        $this->expectException(ModMenuException::class);
+        $this->expectExceptionMessage(t("ModMenu's journal key in the plugins folder is unsafe (it must be a 0600 file owned by the web server user). Fix its permissions or delete it, then try again."));
+        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+    }
+
+    public function testBeginRetriesAPartiallyPublishedKey(): void
+    {
+        // Mutation: reject short reads immediately while another worker publishes.
+        $key = self::KEY_GUARD.bin2hex(self::FIXTURE_KEY);
+        $partial = substr($key, 0, -10);
+        file_put_contents($this->keyFile, $partial);
+        chmod($this->keyFile, 0600);
+        self::$onKeyRetry = function () use ($key, $partial): void {
+            file_put_contents($this->keyFile, substr($key, strlen($partial)), FILE_APPEND);
+            self::$onKeyRetry = null;
+        };
+
+        OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        $this->assertNull(self::$onKeyRetry);
+        [$id] = OperationJournal::pending($this->dir);
+        $this->assertSame(self::LOCKS, OperationJournal::load($this->dir, $id, $this->keyFile)->locks);
     }
 
     /** @dataProvider keyTempSweepEntryPoints */
@@ -380,12 +518,15 @@ class OperationJournalTest extends TestCase
         }
     }
 
-    public function testConcurrentFirstWritesShareOneKey(): void
+    /** @dataProvider keyPublicationMethods */
+    #[DataProvider('keyPublicationMethods')]
+    public function testConcurrentFirstWritesShareOneKey(bool $failLink): void
     {
         // Mutation: publish the key with an overwriting rename or use a losing worker's key.
         if (! function_exists('pcntl_fork') || ! function_exists('pcntl_exec')) {
             $this->markTestSkipped('pcntl is not available.');
         }
+        self::$failLink = $failLink;
         $gate = $this->root.'/start';
         $parent = fopen($gate, 'x');
         flock($parent, LOCK_EX);
@@ -414,12 +555,20 @@ class OperationJournalTest extends TestCase
         }
 
         $this->assertTrue(pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0);
-        $this->assertSame([basename($this->keyFile), 'journal'], array_values(array_diff(scandir($this->root), ['.', '..'])));
         $locks = [];
+        $files = ['.', '..', basename($this->keyFile), 'journal'];
         foreach (OperationJournal::pending($this->dir) as $id) {
             $locks[] = OperationJournal::load($this->dir, $id, $this->keyFile)->locks;
+            $files[] = basename($this->markerFile($id));
         }
         $this->assertEqualsCanonicalizing([['Parent'], ['Child']], $locks);
+        $this->assertEqualsCanonicalizing($files, scandir($this->root));
+    }
+
+    public static function keyPublicationMethods(): iterable
+    {
+        yield 'hard link' => [false];
+        yield 'exclusive create fallback' => [true];
     }
 
     public function testSignatureCoversJournalRecords(): void
@@ -443,14 +592,29 @@ class OperationJournalTest extends TestCase
         chmod($this->keyFile, 0600);
     }
 
+    private function markerFile(string $id): string
+    {
+        return $this->root.'/.modmenu-journal-open-'.$id.'.php';
+    }
+
+    private function readFixtureNonce(string $id): string
+    {
+        return substr(file_get_contents($this->markerFile($id)), strlen(self::KEY_GUARD));
+    }
+
     private function readFixtureKey(): string
     {
         return hex2bin(substr(file_get_contents($this->keyFile), strlen(self::KEY_GUARD)));
     }
 
-    private static function document(string $id, array $steps, array $overrides = [], string $key = self::FIXTURE_KEY): string
-    {
-        $fields = ['v' => 2, 'id' => $id, 'locks' => self::LOCKS, 'steps' => $steps];
+    private static function document(
+        string $id,
+        array $steps,
+        array $overrides = [],
+        string $key = self::FIXTURE_KEY,
+        string $nonce = self::NONCE
+    ): string {
+        $fields = ['v' => 3, 'id' => $id, 'nonce' => $nonce, 'locks' => self::LOCKS, 'steps' => $steps];
         $document = $overrides + $fields;
         $canonical = array_replace($fields, array_intersect_key($document, $fields));
         if (is_array($canonical['steps'])) {

@@ -408,6 +408,7 @@ class PluginManager extends Base
         $lockFailed = static fn () => new ModMenuException(t('ModMenu could not lock its operation journal for recovery.'));
         try {
             if (SecureFile::inspect($dir, true, $damaged) === null) {
+                OperationJournal::removeStaleMarkers($dir, $this->journalKeyFile());
                 return [];
             }
             $pending = OperationJournal::pending($dir);
@@ -433,6 +434,7 @@ class PluginManager extends Base
                     }
                 }
                 $this->removeStaleJournalTemps($dir);
+                OperationJournal::removeStaleMarkers($dir, $this->journalKeyFile());
                 $remaining = OperationJournal::pending($dir);
                 if ($remaining !== [] && ($recovery['status'] === 'complete' || array_diff($remaining, $pending) !== [])) {
                     self::blockRecovery($recovery, 'failed', $this->pendingRecoveryPlugins($dir, $remaining));
@@ -542,7 +544,7 @@ class PluginManager extends Base
             }
 
             self::blockRecovery($recovery, 'failed', $plugins);
-            return @rename($path, $dir . '/' . $id . '.invalid')
+            return OperationJournal::quarantine($dir, $id, $this->journalKeyFile())
                 ? t('A damaged ModMenu journal was set aside: %s', $id)
                 : t('ModMenu could not set aside a damaged operation journal: %s', $id);
         } catch (\Throwable $e) {
