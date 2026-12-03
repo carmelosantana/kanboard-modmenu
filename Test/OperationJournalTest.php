@@ -63,6 +63,7 @@ class OperationJournalTest extends TestCase
             self::REMOVE,
             ['op' => 'restore_previous', 'name' => 'Successor', 'parked' => 'fedcba9876543210'],
             ['op' => 'move', 'name' => 'Legacy', 'from' => 'disabled', 'to' => 'active'],
+            ['op' => 'move', 'name' => 'Successor', 'from' => 'active', 'to' => 'disabled', 'aside' => '0123456789abcdef'],
             ['op' => 'finalize', 'name' => 'Successor', 'version' => '1.2.3-rc.1+meta'],
         ];
         foreach ($steps as $step) {
@@ -180,6 +181,11 @@ class OperationJournalTest extends TestCase
             'absolute activated' => ['activated' => '/tmp/foreign'] + self::REMOVE,
             'absolute move source' => ['op' => 'move', 'name' => 'Legacy', 'from' => '/tmp', 'to' => 'active'],
             'absolute move destination' => ['op' => 'move', 'name' => 'Legacy', 'from' => 'active', 'to' => '/tmp'],
+            'absolute aside id' => ['op' => 'move', 'name' => 'Legacy', 'from' => 'active', 'to' => 'disabled', 'aside' => '/tmp/foreign'],
+            'short aside id' => ['op' => 'move', 'name' => 'Legacy', 'from' => 'active', 'to' => 'disabled', 'aside' => 'abcd'],
+            'null aside id' => ['op' => 'move', 'name' => 'Legacy', 'from' => 'active', 'to' => 'disabled', 'aside' => null],
+            'non-boolean new copy' => ['op' => 'move', 'name' => 'Legacy', 'from' => 'active', 'to' => 'disabled', 'aside' => $id, 'new_copy' => 1],
+            'new copy restoring active' => ['op' => 'move', 'name' => 'Legacy', 'from' => 'disabled', 'to' => 'active', 'aside' => $id, 'new_copy' => true],
             'absolute parked id' => ['op' => 'restore_previous', 'name' => 'Successor', 'parked' => '/tmp/foreign'],
             'short parked id' => ['op' => 'restore_previous', 'name' => 'Successor', 'parked' => 'abcd'],
             'null parked id' => ['op' => 'restore_previous', 'name' => 'Successor', 'parked' => null],

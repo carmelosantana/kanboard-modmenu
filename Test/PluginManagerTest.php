@@ -922,6 +922,7 @@ class PluginManagerTest extends Base
                     $this->assertDirectoryDoesNotExist($paths[$step['role']] . '/' . $step['name']);
                     break;
                 case 'move':
+                    $this->assertMatchesRegularExpression('/\A[0-9a-f]{16}\z/', $step['aside'] ?? '');
                     $this->assertDirectoryDoesNotExist($paths[$step['from']] . '/' . $step['name']);
                     $this->assertDirectoryExists($paths[$step['to']] . '/' . $step['name']);
                     break;
@@ -1018,6 +1019,51 @@ class PluginManagerTest extends Base
         OperationJournal::begin($dir, ['Alpha', 'Beta'])
             ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active']);
         return $dir;
+    }
+
+    /** @dataProvider interruptedCrossFilesystemMoves */
+    #[\PHPUnit\Framework\Attributes\DataProvider('interruptedCrossFilesystemMoves')]
+    public function testRecoveryRestoresInterruptedCrossFilesystemMove(string $asideRole, ?string $publishedRole): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $paths = ['active' => $this->active, 'disabled' => $this->disabled];
+        $aside = '0123456789abcdef';
+        $asideName = '.modmenu-move-' . $aside;
+        $this->seedPlugin($paths[$asideRole], $asideName, $publishedRole === null ? '1.0.0' : '0.0.0');
+        if ($publishedRole !== null) {
+            $this->seedPlugin($paths[$publishedRole], 'Alpha', '1.0.0');
+        }
+        OperationJournal::begin($dir, ['Alpha'])
+            ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => $aside]);
+
+        $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha.'], $this->manager->recoverInterrupted());
+        $this->assertSame('1.0.0', $this->manager->installedMap()['Alpha']['version']);
+        $this->assertDirectoryExists($this->active . '/Alpha');
+        $this->assertDirectoryDoesNotExist($this->disabled . '/Alpha');
+        $this->assertDirectoryDoesNotExist($paths[$asideRole] . '/' . $asideName);
+        $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public static function interruptedCrossFilesystemMoves(): iterable
+    {
+        yield 'parked during forward move' => ['active', null];
+        yield 'parked during undo' => ['disabled', null];
+        yield 'published during forward move' => ['active', 'disabled'];
+        yield 'published during undo' => ['disabled', 'active'];
+    }
+
+    public function testInterruptedMoveWithoutEitherEndpointIsQuarantined(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        OperationJournal::begin($dir, ['Alpha'])
+            ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active']);
+        [$id] = OperationJournal::pending($dir);
+
+        $failed = false;
+        $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted($failed));
+        $this->assertTrue($failed);
+        $this->assertFileExists($dir . '/' . $id . '.invalid');
+        $this->assertSame([], OperationJournal::pending($dir));
     }
 
     public function testRecoveryTwiceIsIdempotent(): void

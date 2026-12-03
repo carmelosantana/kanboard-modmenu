@@ -32,6 +32,7 @@ class PluginManager extends Base
     const NOT_LISTED = '%s is not listed by this private source';
 
     private const PLUGIN_LOCK_BUSY = 2;
+    private const MOVE_ASIDE_PREFIX = '/.modmenu-move-';
 
     /** @var string */
     private $activeDir;
@@ -49,6 +50,9 @@ class PluginManager extends Base
 
     /** @var array<string, resource> Plugin locks held by withPluginLocks, keyed by PluginName::key(). */
     private array $heldLocks = [];
+
+    /** @var array<string, string> Aside IDs for journalled enable/disable calls. */
+    private array $moveAsides = [];
 
     private function activeDir(): string
     {
@@ -158,7 +162,7 @@ class PluginManager extends Base
         // guardSelf() is intentionally omitted: ModMenu is always active and can
         // never be in the disabled dir, so re-enabling it is impossible in practice
         // and harmless in theory — no protection is needed here.
-        $this->withPluginLock($name, fn () => $this->move($name, $this->disabledDir(), $this->activeDir()));
+        $this->withPluginLock($name, fn () => $this->move($name, $this->disabledDir(), $this->activeDir(), $this->moveAsides[$name] ?? null));
     }
 
     public function disable(string $name, ?string $replacement = null): void
@@ -167,7 +171,7 @@ class PluginManager extends Base
         $this->guardSelf($name);
         $this->withPluginLock($name, function () use ($name, $replacement): void {
             $this->assertNoActiveDependents($name, $replacement);
-            $this->move($name, $this->activeDir(), $this->disabledDir());
+            $this->move($name, $this->activeDir(), $this->disabledDir(), $this->moveAsides[$name] ?? null);
         });
     }
 
@@ -346,12 +350,10 @@ class PluginManager extends Base
             }
 
             if ($before[$old]['status'] === 'active') {
-                $this->recordStep($journal, ['op' => 'move', 'name' => $old, 'from' => 'disabled', 'to' => 'active']);
-                $this->disable($old, $successor);
+                $this->moveWithUndo($journal, $old, 'disabled', 'active', fn () => $this->disable($old, $successor));
             }
             if (($before[$successor]['status'] ?? 'disabled') === 'disabled') {
-                $this->recordStep($journal, ['op' => 'move', 'name' => $successor, 'from' => 'active', 'to' => 'disabled']);
-                $this->enable($successor);
+                $this->moveWithUndo($journal, $successor, 'active', 'disabled', fn () => $this->enable($successor), newCopy: $check['install']);
             }
             $journal->record(['op' => 'commit']);
         } catch (\Throwable $e) {
@@ -455,9 +457,13 @@ class PluginManager extends Base
                 if ($journal->locks !== $snapshot->locks) {
                     throw new JournalDamaged();
                 }
-                foreach ($journal->steps() as $step) {
+                $newCopies = [];
+                foreach ($journal->steps() as $index => $step) {
                     if (isset($step['name']) && ! in_array(PluginName::key($step['name']), $keys, true)) {
                         throw new JournalDamaged();
+                    }
+                    if ($step['op'] === 'remove_copy') {
+                        $newCopies[$step['name']] ??= $index;
                     }
                 }
 
@@ -465,7 +471,16 @@ class PluginManager extends Base
                 if ($committed) {
                     $this->finalizeMigration($journal);
                 } else {
-                    foreach (array_reverse($journal->steps()) as $step) {
+                    foreach (array_reverse($journal->steps(), true) as $index => $step) {
+                        if ($step['op'] === 'move' && ! isset($step['aside'])) {
+                            // Older writers did not persist an aside ID. Give their undo one.
+                            $step['aside'] = bin2hex(random_bytes(8));
+                            if ($step['from'] === 'active' && $step['to'] === 'disabled'
+                                && ($newCopies[$step['name']] ?? $index) < $index) {
+                                $step['new_copy'] = true;
+                            }
+                            $journal->update($index, $step);
+                        }
                         $this->undoStep($step);
                     }
                 }
@@ -538,7 +553,7 @@ class PluginManager extends Base
         }
 
         if ($activate) {
-            $this->enable($name);
+            $this->moveWithUndo($journal, $name, 'active', 'disabled', fn () => $this->enable($name), newCopy: true);
             $step['activated'] = true;
             $journal->update($index, $step);
         }
@@ -548,6 +563,29 @@ class PluginManager extends Base
     {
         $journal->record($step);
         $this->journalRecorded($step);
+    }
+
+    private function moveWithUndo(OperationJournal $journal, string $name, string $from, string $to, callable $operation, bool $newCopy = false): void
+    {
+        // The roles describe the undo, so the forward move starts in $to.
+        $aside = bin2hex(random_bytes(8));
+        $step = ['op' => 'move', 'name' => $name, 'from' => $from, 'to' => $to, 'aside' => $aside];
+        if ($newCopy) {
+            $step['new_copy'] = true;
+        }
+        $this->recordStep($journal, $step);
+
+        $previous = $this->moveAsides[$name] ?? null;
+        $this->moveAsides[$name] = $aside;
+        try {
+            $operation();
+        } finally {
+            if ($previous === null) {
+                unset($this->moveAsides[$name]);
+            } else {
+                $this->moveAsides[$name] = $previous;
+            }
+        }
     }
 
     private function beginJournal(array $names): OperationJournal
@@ -596,22 +634,59 @@ class PluginManager extends Base
                 $this->rollbackMigrationUpdate($step['name'], $step['parked']);
                 return;
             case 'move':
-                $name = $step['name'];
-                $from = $dirs[$step['from']];
-                $to = $dirs[$step['to']];
-                $destination = $to . '/' . $name;
-                if (is_dir($destination)) {
-                    return;
-                }
-                // A fresh install might never have reached disk, or a prior undo removed it.
-                if (@lstat($from . '/' . $name) !== false) {
-                    $this->move($name, $from, $to);
-                } elseif (@lstat($destination) !== false) {
-                    throw new JournalDamaged();
-                }
+                $this->undoMove($step, $dirs[$step['from']], $dirs[$step['to']]);
                 return;
             case 'finalize':
                 return;
+        }
+    }
+
+    private function undoMove(array $step, string $from, string $to): void
+    {
+        $name = $step['name'];
+        $source = $from . '/' . $name;
+        $destination = $to . '/' . $name;
+        $aside = $step['aside'] ?? null;
+        $asides = $aside === null ? [] : [
+            $source => $from . self::MOVE_ASIDE_PREFIX . $aside,
+            $destination => $to . self::MOVE_ASIDE_PREFIX . $aside,
+        ];
+
+        if (@lstat($source) === false && @lstat($destination) === false) {
+            // The forward move parks in $to; an interrupted undo parks in $from.
+            foreach ($asides as $original => $parked) {
+                if (@lstat($parked) === false) {
+                    continue;
+                }
+                if (is_link($parked) || ! is_dir($parked)) {
+                    throw new JournalDamaged();
+                }
+                if (! @rename($parked, $original)) {
+                    throw new ModMenuException(t('Could not restore "%s".', $name));
+                }
+                break;
+            }
+            // A fresh install can be interrupted before publication or after its rollback removed it.
+            if (@lstat($source) === false && @lstat($destination) === false) {
+                if ($step['new_copy'] ?? false) {
+                    return;
+                }
+                throw new JournalDamaged();
+            }
+        }
+
+        if (! is_dir($destination)) {
+            if (@lstat($source) === false) {
+                throw new JournalDamaged();
+            }
+            $this->move($name, $from, $to, $aside);
+        }
+
+        // Once published, the named copy is authoritative. The aside may be partially deleted.
+        foreach ($asides as $parked) {
+            if (@lstat($parked) !== false) {
+                $this->removePluginCopy($name, $parked);
+            }
         }
     }
 
@@ -1140,7 +1215,7 @@ class PluginManager extends Base
         return PluginSwap::readVersion($this->activeDir() . '/' . $name) ?? '0.0.0';
     }
 
-    private function move(string $name, string $from, string $to): void
+    private function move(string $name, string $from, string $to, ?string $asideId = null): void
     {
         $this->guardName($name);
         $src = $from . '/' . $name;
@@ -1164,9 +1239,9 @@ class PluginManager extends Base
         // of the original or leave both copies visible to the plugin manager.
         $staging = (new PluginSwap($to))->createStaging();
         $staged = $staging . '/' . $name;
-        $aside = $from . '/.modmenu-move-' . bin2hex(random_bytes(8));
+        $aside = $from . self::MOVE_ASIDE_PREFIX . ($asideId ?? bin2hex(random_bytes(8)));
         try {
-            if ($this->copyTree($src, $staged) && @rename($src, $aside)) {
+            if (@lstat($aside) === false && $this->copyTree($src, $staged) && @rename($src, $aside)) {
                 if (! file_exists($dst) && ! is_link($dst) && @rename($staged, $dst)) {
                     PluginSwap::removeTree($aside);
                     return;
@@ -1768,16 +1843,14 @@ class PluginManager extends Base
                 $this->recordStep($journal, ['op' => 'rmdir_if_empty', 'role' => 'disabled']);
             }
             foreach ($conflicts as $other) {
-                $this->recordStep($journal, ['op' => 'move', 'name' => $other, 'from' => 'disabled', 'to' => 'active']);
-                $this->disable($other);
+                $this->moveWithUndo($journal, $other, 'disabled', 'active', fn () => $this->disable($other));
             }
             $this->resolveDependencies($plan, $journal, keepInstalled: true);
             // Recovery may run after the target is published but before the commit is durable.
-            $this->recordActivationUndo($journal, $name);
             if ($action === 'install') {
-                $this->installFromUrl($target, $name);
+                $this->activateWithUndo($journal, $name, fn () => $this->installFromUrl($target, $name), newCopy: true);
             } else {
-                $this->enable($name);
+                $this->activateWithUndo($journal, $name, fn () => $this->enable($name));
             }
             $journal->record(['op' => 'commit']);
         } catch (\Throwable $cause) {
@@ -1822,14 +1895,16 @@ class PluginManager extends Base
         }
     }
 
-    private function recordActivationUndo(OperationJournal $journal, string $name): void
+    private function activateWithUndo(OperationJournal $journal, string $name, callable $activate, bool $newCopy = false): void
     {
         $path = $this->activeDir() . '/' . $name;
         clearstatcache(true, $path);
         // A stale install or enable plan may already have an active copy.
-        if (@lstat($path) === false) {
-            $this->recordStep($journal, ['op' => 'move', 'name' => $name, 'from' => 'active', 'to' => 'disabled']);
+        if (@lstat($path) !== false) {
+            $activate();
+            return;
         }
+        $this->moveWithUndo($journal, $name, 'active', 'disabled', $activate, $newCopy);
     }
 
     /**
@@ -2045,22 +2120,25 @@ class PluginManager extends Base
         }
         foreach ($plan as $step) {
             $name = $step['plugin'];
-            if ($journal !== null && $keepInstalled && in_array($step['action'], ['install', 'enable'], true)) {
-                $this->recordActivationUndo($journal, $name);
-            }
             switch ($step['action']) {
                 case 'install':
-                    if ($journal === null || $keepInstalled) {
-                        $this->installFromUrl((string) $step['download'], $name);
-                        break;
+                    $url = (string) $step['download'];
+                    if ($journal === null) {
+                        $this->installFromUrl($url, $name);
+                    } elseif ($keepInstalled) {
+                        $this->activateWithUndo($journal, $name, fn () => $this->installFromUrl($url, $name), newCopy: true);
+                    } else {
+                        $this->installForMigration($url, $name, $journal, true);
                     }
-                    $this->installForMigration((string) $step['download'], $name, $journal, true);
                     break;
                 case 'enable':
-                    if ($journal !== null && ! $keepInstalled) {
-                        $this->recordStep($journal, ['op' => 'move', 'name' => $name, 'from' => 'active', 'to' => 'disabled']);
+                    if ($journal === null) {
+                        $this->enable($name);
+                    } elseif ($keepInstalled) {
+                        $this->activateWithUndo($journal, $name, fn () => $this->enable($name));
+                    } else {
+                        $this->moveWithUndo($journal, $name, 'active', 'disabled', fn () => $this->enable($name));
                     }
-                    $this->enable($name);
                     break;
                 case 'update':
                     if ($journal !== null && $keepInstalled) {
