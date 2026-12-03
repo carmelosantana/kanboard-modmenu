@@ -12,6 +12,7 @@ class OperationJournalTest extends TestCase
     private const ID = '0123456789abcdef';
     private const LOCKS = ['Legacy', 'Successor'];
     private const REMOVE = ['op' => 'remove_copy', 'name' => 'Successor', 'role' => 'disabled', 'activated' => false];
+    private const COMMIT = ['op' => 'commit'];
 
     private string $root;
     private string $dir;
@@ -61,7 +62,6 @@ class OperationJournalTest extends TestCase
             ['op' => 'rmdir_if_empty', 'role' => 'disabled'],
             self::REMOVE,
             ['op' => 'restore_previous', 'name' => 'Successor', 'parked' => 'fedcba9876543210'],
-            ['op' => 'restore_previous', 'name' => 'Successor', 'parked' => null],
             ['op' => 'move', 'name' => 'Legacy', 'from' => 'disabled', 'to' => 'active'],
             ['op' => 'finalize', 'name' => 'Successor', 'version' => '1.2.3-rc.1+meta'],
         ];
@@ -102,6 +102,27 @@ class OperationJournalTest extends TestCase
         $this->assertSame([self::REMOVE], OperationJournal::load($this->dir, $id)->steps());
     }
 
+    /** @dataProvider commitRecords */
+    #[DataProvider('commitRecords')]
+    public function testIsCommitted(array $steps, bool $committed): void
+    {
+        $journal = OperationJournal::begin($this->dir, self::LOCKS);
+        [$id] = OperationJournal::pending($this->dir);
+        foreach ($steps as $step) {
+            $journal->record($step);
+        }
+        $this->assertSame($committed, $journal->isCommitted());
+        $this->assertSame($committed, OperationJournal::load($this->dir, $id)->isCommitted());
+    }
+
+    public static function commitRecords(): iterable
+    {
+        yield 'empty journal' => [[], false];
+        yield 'undo only' => [[self::REMOVE], false];
+        yield 'commit only' => [[self::COMMIT], true];
+        yield 'commit after undo' => [[self::REMOVE, self::COMMIT], true];
+    }
+
     /** @dataProvider hostileRecords */
     #[DataProvider('hostileRecords')]
     public function testLoadRejectsHostileRecords(string $id, ?string $json, int $mode = 0600): void
@@ -139,6 +160,8 @@ class OperationJournalTest extends TestCase
         yield 'empty lock name' => [$id, self::document($id, [], ['locks' => ['']])];
         yield 'duplicate lock name' => [$id, self::document($id, [], ['locks' => ['Legacy', 'Legacy']])];
         yield 'duplicate lock name with different case' => [$id, self::document($id, [], ['locks' => ['Legacy', 'legacy']])];
+        yield 'commit before undo' => [$id, self::document($id, [self::COMMIT, self::REMOVE])];
+        yield 'two commits' => [$id, self::document($id, [self::COMMIT, self::COMMIT])];
 
         $badSteps = [
             'unknown op' => ['op' => 'delete'],
@@ -156,6 +179,9 @@ class OperationJournalTest extends TestCase
             'absolute move destination' => ['op' => 'move', 'name' => 'Legacy', 'from' => 'active', 'to' => '/tmp'],
             'absolute parked id' => ['op' => 'restore_previous', 'name' => 'Successor', 'parked' => '/tmp/foreign'],
             'short parked id' => ['op' => 'restore_previous', 'name' => 'Successor', 'parked' => 'abcd'],
+            'null parked id' => ['op' => 'restore_previous', 'name' => 'Successor', 'parked' => null],
+            'missing parked id' => ['op' => 'restore_previous', 'name' => 'Successor'],
+            'extra commit field' => self::COMMIT + ['name' => 'Successor'],
             'absolute version' => ['op' => 'finalize', 'name' => 'Successor', 'version' => '/tmp/foreign'],
             'long version' => ['op' => 'finalize', 'name' => 'Successor', 'version' => str_repeat('1', 33)],
         ];
@@ -178,6 +204,20 @@ class OperationJournalTest extends TestCase
         $this->assertRejected(fn () => $journal->update(0, ['path' => '/tmp'] + self::REMOVE));
         $this->assertSame([self::REMOVE], $journal->steps());
         $this->assertSame([self::REMOVE], OperationJournal::load($this->dir, $id)->steps());
+    }
+
+    public function testCommitSealsJournalWrites(): void
+    {
+        $journal = OperationJournal::begin($this->dir, self::LOCKS);
+        [$id] = OperationJournal::pending($this->dir);
+        $journal->record(self::REMOVE);
+        $this->assertRejected(fn () => $journal->update(0, self::COMMIT));
+        $journal->record(self::COMMIT);
+        $this->assertRejected(fn () => $journal->record(self::REMOVE));
+        $this->assertRejected(fn () => $journal->record(self::COMMIT));
+        $this->assertRejected(fn () => $journal->update(0, self::COMMIT));
+        $this->assertRejected(fn () => $journal->update(1, self::REMOVE));
+        $this->assertSame([self::REMOVE, self::COMMIT], OperationJournal::load($this->dir, $id)->steps());
     }
 
     public function testFilesAreOwnerOnly(): void

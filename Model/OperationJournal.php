@@ -59,6 +59,11 @@ final class OperationJournal
         return $this->steps;
     }
 
+    public function isCommitted(): bool
+    {
+        return ($this->steps[array_key_last($this->steps)]['op'] ?? null) === 'commit';
+    }
+
     public function close(): void
     {
         if (SecureFile::inspect($this->dir, true, self::damaged(...)) === null
@@ -117,8 +122,9 @@ final class OperationJournal
         }
 
         $steps = [];
-        foreach ($document->steps as $step) {
-            if (! is_object($step) || ! self::validStep((array) $step)) {
+        $last = array_key_last($document->steps);
+        foreach ($document->steps as $i => $step) {
+            if (! is_object($step) || ! self::validStep((array) $step, $i === $last)) {
                 throw new JournalDamaged();
             }
             $steps[] = (array) $step;
@@ -129,7 +135,7 @@ final class OperationJournal
 
     private function writeStep(int $i, array $step): void
     {
-        if (! self::validStep($step)) {
+        if ($this->isCommitted() || ! self::validStep($step, $i === count($this->steps))) {
             throw self::writeFailed();
         }
 
@@ -203,9 +209,12 @@ final class OperationJournal
         return true;
     }
 
-    private static function validStep(array $step): bool
+    private static function validStep(array $step, bool $canCommit): bool
     {
         $op = $step['op'] ?? null;
+        if ($op === 'commit') {
+            return $canCommit && self::hasKeys($step, ['op']);
+        }
         if ($op === 'rmdir_if_empty') {
             return self::hasKeys($step, ['op', 'role']) && $step['role'] === 'disabled';
         }
@@ -219,7 +228,7 @@ final class OperationJournal
             'remove_copy' => self::hasKeys($step, ['activated', 'name', 'op', 'role'])
                 && self::isRole($step['role']) && is_bool($step['activated']),
             'restore_previous' => self::hasKeys($step, ['name', 'op', 'parked'])
-                && ($step['parked'] === null || self::isId($step['parked'])),
+                && self::isId($step['parked']),
             'move' => self::hasKeys($step, ['from', 'name', 'op', 'to'])
                 && self::isRole($step['from']) && self::isRole($step['to']),
             'finalize' => self::hasKeys($step, ['name', 'op', 'version'])

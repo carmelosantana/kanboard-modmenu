@@ -871,45 +871,131 @@ class PluginManagerTest extends Base
         $this->assertFileExists($this->disabled . '/ShadcnTheme/Plugin.php');
     }
 
-    public function testRecordIsWrittenBeforeEachStep(): void
+    /** @dataProvider migrationJournalSteps */
+    #[\PHPUnit\Framework\Attributes\DataProvider('migrationJournalSteps')]
+    public function testRecordIsWrittenBeforeEachStep(string $requirementAction, array $expectedOps): void
     {
         $this->container['modMenuPrivateStateDir'] = $this->root . '/state';
         $dir = OperationJournal::defaultDir($this->container);
         $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
-        $this->seedPlugin($this->disabled, 'Foundation', '1.0.0');
-        $requires = [['plugin' => 'Foundation']];
-        $zip = $this->makeZip('Harbor', '2.0.0', null, ['requires' => $requires]);
+
+        $requires = [];
+        $archives = [];
+        if ($requirementAction === 'enable') {
+            $this->seedPlugin($this->disabled, 'Foundation', '1.0.0');
+            $requires = [['plugin' => 'Foundation']];
+        } elseif ($requirementAction === 'update') {
+            $this->seedPlugin($this->active, 'Foundation', '1.0.0');
+            $requires = [['plugin' => 'Foundation', 'min_version' => '2.0.0']];
+            $archives['Foundation'] = $this->makeZip('Foundation', '2.0.0');
+        } else {
+            rmdir($this->disabled);
+        }
+        $archives['Harbor'] = $this->makeZip('Harbor', '2.0.0', null, ['requires' => $requires]);
+        foreach ($archives as $name => $zip) {
+            $catalog[$name] = ['download' => "https://x/$name.zip", 'version' => '2.0.0', 'sha256' => hash_file('sha256', $zip)];
+        }
+        $catalog['Harbor']['requires'] = $requires;
         $downloader = $this->createMock(ArchiveDownloader::class);
-        $downloader->method('download')->willReturn($zip);
+        $downloader->method('download')->willReturnCallback(fn ($url) => $archives[basename($url, '.zip')]);
         $manager = (new MigrationTestPluginManager($this->container))
             ->setDirectories($this->active, $this->disabled)->setArchiveDownloader($downloader);
+
+        $locks = $requires === [] ? ['ShadcnTheme', 'Harbor'] : ['ShadcnTheme', 'Harbor', 'Foundation'];
         $paths = ['active' => $this->active, 'disabled' => $this->disabled];
         $recorded = [];
-        $manager->onJournalRecorded = function (array $step) use ($dir, $paths, &$recorded): void {
+        $manager->onJournalRecorded = function (array $step) use ($dir, $locks, $paths, $manager, $requirementAction, &$recorded): void {
             $ids = OperationJournal::pending($dir);
             $this->assertCount(1, $ids);
             $journal = OperationJournal::load($dir, $ids[0]);
-            $this->assertEqualsCanonicalizing(['ShadcnTheme', 'Harbor', 'Foundation'], $journal->locks);
+            $this->assertEqualsCanonicalizing($locks, $journal->locks);
             $recorded[] = $step;
             $this->assertSame($recorded, $journal->steps());
 
-            $name = $step['name'];
-            if ($step['op'] === 'remove_copy') {
-                $this->assertDirectoryDoesNotExist($paths[$step['role']] . '/' . $name);
-            } elseif ($step['op'] === 'move') {
-                $this->assertDirectoryDoesNotExist($paths[$step['from']] . '/' . $name);
-                $this->assertDirectoryExists($paths[$step['to']] . '/' . $name);
+            switch ($step['op']) {
+                case 'rmdir_if_empty':
+                    $this->assertDirectoryDoesNotExist($paths[$step['role']]);
+                    break;
+                case 'remove_copy':
+                    $this->assertSame('disabled', $step['role']);
+                    $this->assertFalse($step['activated']);
+                    $this->assertDirectoryDoesNotExist($paths[$step['role']] . '/' . $step['name']);
+                    break;
+                case 'move':
+                    $this->assertDirectoryDoesNotExist($paths[$step['from']] . '/' . $step['name']);
+                    $this->assertDirectoryExists($paths[$step['to']] . '/' . $step['name']);
+                    break;
+                case 'restore_previous':
+                case 'finalize':
+                    $this->assertDirectoryDoesNotExist($paths['active'] . '/.modmenu-previous-' . $step['name']);
+                    $this->assertSame('1.0.0', $manager->installedMap()[$step['name']]['version']);
+                    break;
+                case 'commit':
+                    $this->assertSame('active', $manager->installedMap()['Harbor']['status']);
+                    $this->assertSame('disabled', $manager->installedMap()['ShadcnTheme']['status']);
+                    if ($requirementAction === 'update') {
+                        $this->assertSame('2.0.0', $manager->installedMap()['Foundation']['version']);
+                        $this->assertDirectoryExists($paths['active'] . '/.modmenu-previous-Foundation');
+                    }
+                    break;
             }
         };
 
-        $catalog = ['Harbor' => ['download' => 'https://x/harbor.zip', 'sha256' => hash_file('sha256', $zip), 'requires' => $requires]];
         $this->assertSame('Harbor', $manager->migrate('ShadcnTheme', $catalog, true));
-        $this->assertSame([
-            ['op' => 'remove_copy', 'name' => 'Harbor', 'role' => 'disabled', 'activated' => false],
-            ['op' => 'move', 'name' => 'Foundation', 'from' => 'active', 'to' => 'disabled'],
-            ['op' => 'move', 'name' => 'ShadcnTheme', 'from' => 'disabled', 'to' => 'active'],
-            ['op' => 'move', 'name' => 'Harbor', 'from' => 'active', 'to' => 'disabled'],
-        ], $recorded);
+        $this->assertSame($expectedOps, array_map(static fn (array $step) => [$step['op'], $step['name'] ?? null], $recorded));
+    }
+
+    public static function migrationJournalSteps(): iterable
+    {
+        $install = ['remove_copy', 'Harbor'];
+        $switch = [['move', 'ShadcnTheme'], ['move', 'Harbor'], ['commit', null]];
+        yield 'enable requirement' => ['enable', [$install, ['move', 'Foundation'], ...$switch]];
+        yield 'update requirement' => ['update', [$install, ['restore_previous', 'Foundation'], ['finalize', 'Foundation'], ...$switch]];
+        yield 'missing disabled directory' => ['none', [['rmdir_if_empty', null], $install, ...$switch]];
+    }
+
+    public function testCommittedMigrationCanBeFinalizedAgain(): void
+    {
+        $manager = $this->manager;
+        $this->seedPlugin($this->active, 'Foundation', '2.0.0');
+        $this->seedPlugin($this->active, '.modmenu-previous-Foundation', '1.0.0');
+        $dir = $this->root . '/journal';
+        $journal = OperationJournal::begin($dir, ['Foundation']);
+        $journal->record(['op' => 'finalize', 'name' => 'Foundation', 'version' => '2.0.0']);
+        $journal->record(['op' => 'commit']);
+        [$id] = OperationJournal::pending($dir);
+        $finalize = new ReflectionMethod(PluginManager::class, 'finalizeMigration');
+
+        $finalize->invoke($manager, OperationJournal::load($dir, $id));
+        $this->assertDirectoryDoesNotExist($this->active . '/.modmenu-previous-Foundation');
+        $finalize->invoke($manager, OperationJournal::load($dir, $id));
+        $this->assertSame('2.0.0', $manager->installedMap()['Foundation']['version']);
+        $journal->close();
+    }
+
+    public function testMigrationCloseFailureAfterSuccessfulUndoReportsCompleteRollback(): void
+    {
+        $this->container['modMenuPrivateStateDir'] = $this->root . '/state';
+        $dir = OperationJournal::defaultDir($this->container);
+        $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
+        $this->seedPlugin($this->disabled, 'Harbor', '2.0.0');
+        $manager = (new MigrationTestPluginManager($this->container))->setDirectories($this->active, $this->disabled);
+        $manager->beforeEnable = static function () use ($dir): void {
+            [$id] = OperationJournal::pending($dir);
+            unlink($dir . '/' . $id . '.json');
+            throw new ModMenuException('enable Harbor');
+        };
+        try {
+            $manager->migrate('ShadcnTheme', []);
+            $this->fail('Expected migration to fail.');
+        } catch (ModMenuException $e) {
+            $this->assertSame(
+                "Couldn't migrate ShadcnTheme to Harbor, so nothing changed. enable Harbor ModMenu could not close its operation journal.",
+                $e->getMessage()
+            );
+        }
+        $this->assertDirectoryExists($this->active . '/ShadcnTheme');
+        $this->assertDirectoryExists($this->disabled . '/Harbor');
     }
 
     /** @dataProvider migrationOutcomes */

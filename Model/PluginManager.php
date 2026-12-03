@@ -351,6 +351,7 @@ class PluginManager extends Base
                 $this->recordStep($journal, ['op' => 'move', 'name' => $successor, 'from' => 'active', 'to' => 'disabled']);
                 $this->enable($successor);
             }
+            $journal->record(['op' => 'commit']);
         } catch (\Throwable $e) {
             $errors = [$e->getMessage()];
             foreach (array_reverse($journal->steps()) as $step) {
@@ -360,36 +361,52 @@ class PluginManager extends Base
                     $errors[] = $rollbackError->getMessage();
                 }
             }
-            if (count($errors) === 1) {
+            $rolledBack = count($errors) === 1;
+            if ($rolledBack) {
                 try {
                     $journal->close();
                 } catch (\Throwable $closeError) {
                     $errors[] = $closeError->getMessage();
                 }
             }
-            $message = count($errors) === 1
+            $message = $rolledBack
                 ? e("Couldn't migrate %s to %s, so nothing changed.", htmlspecialchars($old), htmlspecialchars($successor))
                 : e("Couldn't fully roll back the migration from %s to %s.", htmlspecialchars($old), htmlspecialchars($successor));
             throw new ModMenuException($message . ' ' . implode(' ', $errors), 0, $e);
         }
 
+        // The commit marker is durable. Cleanup failures leave the journal for finalization.
+        $this->journalRecorded(['op' => 'commit']);
+        $this->finalizeMigration($journal);
+        $journal->close();
+    }
+
+    private function finalizeMigration(OperationJournal $journal): void
+    {
         $swap = new PluginSwap($this->activeDir());
         foreach ($journal->steps() as $step) {
-            if ($step['op'] === 'finalize') {
-                $swap->finalize($step['name'], $step['version']);
+            if ($step['op'] !== 'finalize') {
+                continue;
+            }
+            $name = $step['name'];
+            $previous = $swap->previousDir($name);
+            if ((file_exists($previous) || is_link($previous)) && ! $swap->finalize($name, $step['version'])) {
+                throw new ModMenuException(t('Could not discard the previous version of %s.', $name));
             }
         }
-        $journal->close();
     }
 
     private function installForMigration(string $url, string $name, OperationJournal $journal, bool $activate = false): void
     {
         $index = count($journal->steps());
         $this->downloadAndInstall($url, $name, true, $journal);
+        $step = $journal->steps()[$index] ?? [];
+        if (($step['op'] ?? null) !== 'remove_copy' || ($step['name'] ?? null) !== $name) {
+            throw new ModMenuException(t('ModMenu could not find the install journal record for "%s".', $name));
+        }
 
         if ($activate) {
             $this->enable($name);
-            $step = $journal->steps()[$index];
             $step['activated'] = true;
             $journal->update($index, $step);
         }
@@ -752,7 +769,7 @@ class PluginManager extends Base
 
                 $swap = new PluginSwap($destination);
                 $previous = $swap->previousDir($name);
-                if (! $installDisabled && $journal !== null && (file_exists($previous) || is_link($previous))) {
+                if ($journal !== null && (file_exists($previous) || is_link($previous))) {
                     throw new ModMenuException(t('The previous copy of "%s" is still pending. Finish that update first.', $name));
                 }
                 $staging = $swap->createStaging();
@@ -818,11 +835,10 @@ class PluginManager extends Base
     {
     }
 
-    private function rollbackMigrationUpdate(string $name, ?string $suffix): void
+    private function rollbackMigrationUpdate(string $name, string $suffix): void
     {
         $previous = (new PluginSwap($this->activeDir()))->previousDir($name);
         $target = $this->activeDir() . '/' . $name;
-        $suffix ??= substr(hash('sha256', $name), 0, 16);
         $parked = $this->disabledDir() . '/.modmenu-migration-' . $suffix;
 
         if (is_dir($previous)) {
