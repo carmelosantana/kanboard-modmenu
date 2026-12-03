@@ -1015,8 +1015,9 @@ class ControllerFlowTest extends Base
         $upload = $this->getMockBuilder(UploadController::class)->setConstructorArgs([$this->container])
             ->onlyMethods(['manager'])->getMock();
         $upload->method('manager')->willReturn($manager);
-        $lock = fopen($dir . '/.recover.lock', 'x');
-        chmod($dir . '/.recover.lock', 0600);
+        $lockPath = OperationJournal::stateDir($this->journalKeyFile()) . '/recover.lock';
+        $lock = fopen($lockPath, 'x');
+        chmod($lockPath, 0600);
         $files = $_FILES;
         $_FILES = ['plugin' => ['name' => 'Alpha.zip', 'error' => UPLOAD_ERR_OK, 'tmp_name' => 'unused']];
         try {

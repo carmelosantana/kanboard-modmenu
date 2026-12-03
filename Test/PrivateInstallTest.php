@@ -10,6 +10,7 @@ use Kanboard\Plugin\ModMenu\Model\DependencyResolver;
 use Kanboard\Plugin\ModMenu\Model\DirectoryClient;
 use Kanboard\Plugin\ModMenu\Model\GithubUrl;
 use Kanboard\Plugin\ModMenu\Model\MutationGuard;
+use Kanboard\Plugin\ModMenu\Model\OperationJournal;
 use Kanboard\Plugin\ModMenu\Model\PluginManager;
 use Kanboard\Plugin\ModMenu\Model\PrivateState;
 use Kanboard\Plugin\ModMenu\Model\SourceRepository;
@@ -1053,7 +1054,9 @@ class PrivateInstallTest extends Base
     /** From a fresh handle: the catalog lock is held (shared) and so is $name's plugin lock. */
     private function assertLocksHeld(string $name): void
     {
-        foreach ([$this->dir.'/'.CatalogLock::FILE, $this->root.'/.modmenu-install-'.hash('sha256', strtolower($name)).'.lock'] as $path) {
+        $lockDir = OperationJournal::lockDir($this->active.'/'.OperationJournal::KEY_FILE);
+        $pluginLock = $lockDir.'/'.hash('sha256', strtolower($name)).'.lock';
+        foreach ([$this->dir.'/'.CatalogLock::FILE, $pluginLock] as $path) {
             $this->assertFileExists($path);
             $handle = fopen($path, 'r');
             $this->assertFalse(flock($handle, LOCK_EX | LOCK_NB, $wouldBlock), $path.' is not held');
