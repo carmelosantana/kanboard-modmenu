@@ -229,14 +229,14 @@ final class OperationJournal
             'remove_copy' => self::hasKeys($step, ['activated', 'name', 'op', 'role'])
                 && $step['role'] === 'disabled' && ! $isSelf && is_bool($step['activated']),
             'restore_previous' => self::hasKeys($step, ['name', 'op', 'parked'])
-                && self::isId($step['parked']),
+                && ! $isSelf && self::isId($step['parked']),
             'move' => self::hasKeys(array_diff_key($step, ['new_copy' => true]), ['aside', 'from', 'name', 'op', 'to'])
                 && self::isRole($step['from']) && self::isRole($step['to'])
                 && self::isId($step['aside'])
                 && (! array_key_exists('new_copy', $step) || ($step['new_copy'] === true && $step['from'] === 'active' && $step['to'] === 'disabled'))
                 && (! $isSelf || $step['to'] === 'active'),
             'finalize' => self::hasKeys($step, ['name', 'op', 'version'])
-                && is_string($step['version']) && preg_match('/\A[0-9A-Za-z.+-]{1,32}\z/', $step['version']) === 1,
+                && ! $isSelf && is_string($step['version']) && preg_match('/\A[0-9A-Za-z.+-]{1,32}\z/', $step['version']) === 1,
             default => false,
         };
     }

@@ -40,26 +40,32 @@ class ModMenuController extends BaseController
         return new PluginManager($this->container);
     }
 
-    private function recoverAndFlash(PluginManager $manager): void
+    private function recoverAndFlash(PluginManager $manager, bool $beforeChange = false): bool
     {
-        $messages = $manager->recoverInterrupted($failed);
-        if ($messages === []) {
-            return;
+        $messages = $manager->recoverInterrupted($recovery);
+        $blocked = $beforeChange ? PluginManager::recoveryBlockMessage($recovery) : '';
+        if ($blocked !== '') {
+            $messages[] = $blocked;
         }
 
-        // Kanboard renders a single alert. Keep both pending messages in it.
-        $success = $this->flash->getMessage('success');
-        $failure = $this->flash->getMessage('failure');
-        $this->recoveryNotice = trim($success . ' ' . $failure . ' ' . implode(' ', $messages));
-        $this->recoveryFailed = $failed || $failure !== '';
-        $this->flashResult('', false);
+        if ($messages !== []) {
+            // Kanboard renders a single alert. Keep both pending messages in it.
+            $success = $this->flash->getMessage('success');
+            $failure = $this->flash->getMessage('failure');
+            $this->recoveryNotice = trim($success . ' ' . $failure . ' ' . implode(' ', $messages));
+            $this->recoveryFailed = $blocked !== '' || ($recovery['status'] ?? null) === 'failed' || $failure !== '';
+            $this->flashResult('', false);
+        }
+        return $blocked === '';
     }
 
-    private function recoverBeforeChange(): void
+    private function recoverBeforeChange(?PluginManager $manager = null): bool
     {
-        if ($this->request->isPost()) {
-            $this->recoverAndFlash($this->manager());
+        if (! $this->request->isPost() || $this->recoverAndFlash($manager ?? $this->manager(), true)) {
+            return true;
         }
+        $this->backToInstalled();
+        return false;
     }
 
     private function flashSuccess(string $message): void
@@ -332,7 +338,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $url = $this->postValue('url');
         $this->changeSources(fn (SourceRepository $r) => $r->addSource($url), t('Source added.'));
     }
@@ -370,7 +378,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkRemovalConfirmation();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $url = $this->postValue('url');
         $this->changeSources(fn (SourceRepository $r) => $r->removeSource($url), t('Source removed.'));
     }
@@ -384,7 +394,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $url = trim($this->postValue('url'));
         $ref = trim($this->postValue('token_ref'));
 
@@ -416,7 +428,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkRemovalConfirmation();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $id = $this->postValue('id');
         $this->changeSources(fn (SourceRepository $r) => $r->removePrivateSource($id), t('Private source removed.'));
     }
@@ -446,7 +460,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $name = $this->postValue('name');
         $sourceId = $this->postValue('source_id');
         $this->runAndFlash(
@@ -461,7 +477,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $name = $this->postValue('name');
         $this->runAndFlash(fn (PluginManager $m) => $m->unbind($name), t('%s unbound.', $name));
         $this->backToSources();
@@ -472,7 +490,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $name = $this->postValue('name');
         $sourceId = $this->postValue('source_id');
         $this->runAndFlash(
@@ -516,7 +536,9 @@ class ModMenuController extends BaseController
         }
 
         $this->checkCSRFForm();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         try {
             (new CatalogLock(PrivateState::defaultDir($this->container)))->exclusive(static fn () => $state->reset());
             $this->flashSuccess(t('Private state reset.'));
@@ -589,7 +611,9 @@ class ModMenuController extends BaseController
     private function doMigrate(): void
     {
         $manager = $this->manager();
-        $this->recoverAndFlash($manager);
+        if (! $this->recoverBeforeChange($manager)) {
+            return;
+        }
         $name = $this->postValue('name');
 
         try {
@@ -640,7 +664,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $name = $this->postValue('name');
         $guarded = $this->guardedCatalogOrRefuse(false);
         if ($guarded === null) {
@@ -657,7 +683,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $this->runAndFlash(fn (PluginManager $m) => $m->disable($this->postValue('name')), t('Plugin disabled.'));
         $this->backToInstalled();
     }
@@ -666,7 +694,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkRemovalConfirmation();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $this->runAndFlash(fn (PluginManager $m) => $m->uninstall($this->postValue('name')), t('Plugin removed.'));
         $this->backToInstalled();
     }
@@ -675,7 +705,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $name   = $this->postValue('name');
         $target = $this->postValue('archive_url');
 
@@ -715,7 +747,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $name    = $this->postValue('name');
         $action  = $this->postValue('action') === 'install' ? 'install' : 'enable';
         $manager = $this->manager();
@@ -785,7 +819,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $guarded = $this->guardedCatalogOrRefuse(true);
         if ($guarded === null) {
             return;
@@ -836,7 +872,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $this->csrfFormChecked = true;
         $toDirectory = $this->postValue('back') === 'browse';
         $names = $this->request->getRawValue('names') ?? [];
@@ -907,7 +945,9 @@ class ModMenuController extends BaseController
             $this->doMigrate();
             return;
         }
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $name   = $this->postValue('name');
         $action = $this->postValue('action') === 'install' ? 'install' : 'enable';
 
@@ -958,7 +998,9 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
-        $this->recoverBeforeChange();
+        if (! $this->recoverBeforeChange()) {
+            return;
+        }
         $expected = $this->postValue('name');
         $guarded = $this->guardedCatalogOrRefuse(true);
         if ($guarded === null) {

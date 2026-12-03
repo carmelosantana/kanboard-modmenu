@@ -174,6 +174,8 @@ class OperationJournalTest extends TestCase
             'active rmdir' => ['op' => 'rmdir_if_empty', 'role' => 'active'],
             'active remove' => ['role' => 'active'] + self::REMOVE,
             'remove ModMenu' => ['name' => 'ModMenu'] + self::REMOVE,
+            'restore ModMenu' => ['op' => 'restore_previous', 'name' => 'modMENU', 'parked' => $id],
+            'finalize ModMenu' => ['op' => 'finalize', 'name' => 'modMENU', 'version' => '1.0.0'],
             'disable ModMenu' => ['op' => 'move', 'name' => 'modMENU', 'from' => 'active', 'to' => 'disabled', 'aside' => $id],
             'extra field' => self::REMOVE + ['path' => '/tmp/foreign'],
             'missing field' => ['op' => 'remove_copy', 'role' => 'disabled', 'name' => 'Successor'],

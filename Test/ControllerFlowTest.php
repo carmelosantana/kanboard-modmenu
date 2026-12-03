@@ -823,6 +823,75 @@ class ControllerFlowTest extends Base
         $this->assertStringContainsString('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes['success']);
     }
 
+    public function testFailedRecoveryBlocksInstallUntilTheNextPostCanRecover(): void
+    {
+        $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['renameDir', 'installFromUrl'])->getMock();
+        $this->interruptedChangeFixture($manager);
+        $dir = OperationJournal::defaultDir($this->container);
+        $before = OperationJournal::pending($dir);
+        $canRecover = false;
+        $manager->method('renameDir')->willReturnCallback(
+            static function (string $from, string $to) use (&$canRecover): bool {
+                return $canRecover && rename($from, $to);
+            }
+        );
+        $url = 'https://x/shadcn.zip';
+        $manager->expects($this->once())->method('installFromUrl')->with($url, 'ShadcnTheme')
+            ->willReturnCallback(function () use ($manager, $dir): string {
+                $this->assertSame([], OperationJournal::pending($dir));
+                $this->assertSame('active', $manager->installedMap()['ShadcnTheme']['status']);
+                return 'ShadcnTheme';
+            });
+
+        $catalog = ['ShadcnTheme' => ['download' => $url, 'sha256' => str_repeat('a', 64)]];
+        $this->post(['name' => 'ShadcnTheme']);
+        $this->controller($manager, $catalog)->install();
+
+        $this->assertSame($before, OperationJournal::pending($dir));
+        $this->assertSame('disabled', $manager->installedMap()['ShadcnTheme']['status']);
+        $this->assertStringContainsString('ModMenu is still repairing an interrupted change (ShadcnTheme). Try again in a moment.', $this->flashes['failure']);
+
+        $canRecover = true;
+        $this->controller($manager, $catalog)->install();
+
+        $this->assertStringContainsString('Plugin installed.', $this->flashes['success']);
+        $this->assertStringContainsString('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes['success']);
+    }
+
+    public function testBusyRecoveryBlocksPostIncludingUpload(): void
+    {
+        $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['installFromFile'])->getMock();
+        $this->interruptedChangeFixture($manager);
+        $manager->expects($this->never())->method('installFromFile');
+        $dir = OperationJournal::defaultDir($this->container);
+        $before = OperationJournal::pending($dir);
+        $upload = $this->getMockBuilder(UploadController::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['manager'])->getMock();
+        $upload->method('manager')->willReturn($manager);
+        $lock = fopen($dir . '/.recover.lock', 'x');
+        chmod($dir . '/.recover.lock', 0600);
+        $files = $_FILES;
+        $_FILES = ['plugin' => ['name' => 'Alpha.zip', 'error' => UPLOAD_ERR_OK, 'tmp_name' => 'unused']];
+        try {
+            $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
+            $this->post(['name' => 'ShadcnTheme', 'confirmed' => '1']);
+            $this->controller($manager)->uninstall();
+            $message = 'ModMenu is still repairing an interrupted change (ShadcnTheme). Try again in a moment.';
+            $this->assertSame(['failure' => $message], $this->flashes);
+            $this->assertSame('disabled', $manager->installedMap()['ShadcnTheme']['status']);
+
+            $this->flashes = [];
+            $upload->upload();
+            $this->assertSame(['failure' => $message], $this->flashes);
+            $this->assertSame($before, OperationJournal::pending($dir));
+        } finally {
+            $_FILES = $files;
+            fclose($lock);
+        }
+    }
+
     public function testUploadRecoversAfterCsrfAndBeforeInstalling(): void
     {
         $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])

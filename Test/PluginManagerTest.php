@@ -1129,9 +1129,8 @@ class PluginManagerTest extends Base
         $journal->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'active', 'to' => 'disabled', 'aside' => '0123456789abcdef']);
         [$id] = OperationJournal::pending($dir);
 
-        $failed = false;
-        $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted($failed));
-        $this->assertTrue($failed);
+        $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted($recovery));
+        $this->assertSame(['status' => 'failed', 'plugins' => ['Alpha']], $recovery);
         $this->assertFileExists($dir . '/' . $id . '.invalid');
         $this->assertSame([], OperationJournal::pending($dir));
     }
@@ -1165,11 +1164,13 @@ class PluginManagerTest extends Base
         $before = OperationJournal::pending($dir);
         $holder = (new PluginManager($this->container))->setDirectories($this->active, $this->disabled);
         $holder->withPluginLocks(['Beta'], function () use ($dir, $before): void {
-            $this->assertSame([], $this->manager->recoverInterrupted());
+            $this->assertSame([], $this->manager->recoverInterrupted($recovery));
+            $this->assertSame(['status' => 'busy', 'plugins' => ['Alpha', 'Beta']], $recovery);
             $this->assertSame($before, OperationJournal::pending($dir));
             $this->assertDirectoryExists($this->disabled . '/Alpha');
         });
-        $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted());
+        $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted($recovery));
+        $this->assertSame(['status' => 'complete', 'plugins' => []], $recovery);
     }
 
     public function testConcurrentRecoveryRunsOnce(): void
@@ -1180,7 +1181,8 @@ class PluginManagerTest extends Base
         chmod($dir . '/.recover.lock', 0600);
         try {
             $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
-            $this->assertSame([], $this->manager->recoverInterrupted());
+            $this->assertSame([], $this->manager->recoverInterrupted($recovery));
+            $this->assertSame(['status' => 'busy', 'plugins' => ['Alpha', 'Beta']], $recovery);
             $this->assertSame($before, OperationJournal::pending($dir));
             $this->assertDirectoryExists($this->disabled . '/Alpha');
         } finally {
@@ -1202,7 +1204,8 @@ class PluginManagerTest extends Base
         $manager->expects($this->once())->method('removeTree')->with($this->disabled . '/Beta')->willReturn(false);
         $manager->expects($this->once())->method('quarantinePluginCopy')->with($this->disabled . '/Beta')->willReturn(false);
 
-        $this->assertSame(["Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: Alpha, Beta"], $manager->recoverInterrupted());
+        $this->assertSame(["Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: Alpha, Beta"], $manager->recoverInterrupted($recovery));
+        $this->assertSame(['status' => 'failed', 'plugins' => ['Alpha', 'Beta']], $recovery);
         $this->assertSame([$id], OperationJournal::pending($dir));
         $this->assertDirectoryExists($this->disabled . '/Beta');
         $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted());
@@ -1225,6 +1228,51 @@ class PluginManagerTest extends Base
         $this->assertFileExists($dir . '/' . $id . '.invalid');
         $this->assertDirectoryExists($this->disabled . '/Alpha');
         $this->assertDirectoryDoesNotExist($this->active . '/Alpha');
+    }
+
+    /** @dataProvider unsafeRecoveryDirectories */
+    #[\PHPUnit\Framework\Attributes\DataProvider('unsafeRecoveryDirectories')]
+    public function testUnsafeRecoveryDirectoryLeavesTheJournalAndPluginsUntouched(string $role, string $type): void
+    {
+        $dir = $this->journalInterruptedMove();
+        $path = $role === 'journal' ? $dir : $this->disabled;
+        $original = $path;
+        if ($type === 'foreign owner') {
+            if (! function_exists('posix_geteuid') || posix_geteuid() !== 0 || ! @chown($path, 65534)) {
+                $this->markTestSkipped('Changing directory ownership requires root with chown permission.');
+            }
+        } else {
+            $original = $path . '-original';
+            rename($path, $original);
+            $type === 'symlink' ? symlink($original, $path) : touch($path);
+        }
+        $journalDir = $role === 'journal' ? $original : $dir;
+        $before = scandir($journalDir);
+
+        try {
+            $messages = $this->manager->recoverInterrupted($recovery);
+
+            $this->assertSame('failed', $recovery['status']);
+            $this->assertStringContainsString('damaged', implode(' ', $messages));
+            $this->assertSame($before, scandir($journalDir));
+            $this->assertDirectoryExists(($role === 'disabled' ? $original : $this->disabled) . '/Alpha');
+            $this->assertDirectoryDoesNotExist($this->active . '/Alpha');
+        } finally {
+            if ($type === 'foreign owner') {
+                chown($path, posix_geteuid());
+            } else {
+                unlink($path);
+            }
+        }
+    }
+
+    public static function unsafeRecoveryDirectories(): iterable
+    {
+        foreach (['disabled', 'journal'] as $role) {
+            foreach (['symlink', 'file', 'foreign owner'] as $type) {
+                yield "$role $type" => [$role, $type];
+            }
+        }
     }
 
     public function testInterruptedMoveWithNonDirectoryDestinationIsQuarantined(): void

@@ -397,12 +397,14 @@ class PluginManager extends Base
     }
 
     /**
-     * @param bool|null $failed Receives whether recovery encountered an error to report.
+     * @param array{status: 'complete'|'busy'|'failed', plugins: list<string>}|null $recovery
      * @return list<string> Recovery notices for the current request.
      */
-    public function recoverInterrupted(?bool &$failed = null): array
+    public function recoverInterrupted(?array &$recovery = null): array
     {
-        $failed = false;
+        $recovery = ['status' => 'complete', 'plugins' => []];
+        $messages = [];
+        $pending = [];
         $dir = OperationJournal::defaultDir($this->container);
         $damaged = static fn () => new JournalDamaged();
         $lockFailed = static fn () => new ModMenuException(t('ModMenu could not lock its operation journal for recovery.'));
@@ -410,44 +412,101 @@ class PluginManager extends Base
             if (SecureFile::inspect($dir, true, $damaged) === null) {
                 return [];
             }
+            $pending = OperationJournal::pending($dir);
+            if ($pending !== []) {
+                $this->assertRecoveryDisabledDirectory();
+            }
             $lock = SecureFile::openLockFile($dir . '/.recover.lock', $damaged, $lockFailed);
             try {
                 if (! @flock($lock, LOCK_EX | LOCK_NB, $wouldBlock)) {
                     if ($wouldBlock) {
+                        self::blockRecovery($recovery, 'busy', self::pendingRecoveryPlugins($dir, OperationJournal::pending($dir)));
                         return [];
                     }
                     throw $lockFailed();
                 }
 
-                $messages = [];
-                foreach (OperationJournal::pending($dir) as $id) {
-                    $message = $this->recoverJournal($dir, $id, $failed);
+                $pending = OperationJournal::pending($dir);
+                foreach ($pending as $id) {
+                    $this->assertRecoveryDisabledDirectory();
+                    $message = $this->recoverJournal($dir, $id, $recovery);
                     if ($message !== null) {
                         $messages[] = $message;
                     }
                 }
                 $this->removeStaleJournalTemps($dir);
+                $remaining = OperationJournal::pending($dir);
+                if ($remaining !== [] && ($recovery['status'] === 'complete' || array_diff($remaining, $pending) !== [])) {
+                    self::blockRecovery($recovery, 'failed', self::pendingRecoveryPlugins($dir, $remaining));
+                }
                 return $messages;
             } finally {
                 fclose($lock);
             }
         } catch (ModMenuException $e) {
-            $failed = true;
-            return [$e->getMessage()];
+            self::blockRecovery($recovery, 'failed', self::pendingRecoveryPlugins($dir, $pending));
+            $messages[] = $e->getMessage();
+            return $messages;
         }
     }
 
-    private function recoverJournal(string $dir, string $id, bool &$failed): ?string
+    public static function recoveryBlockMessage(?array $recovery): string
+    {
+        if ($recovery === null || $recovery['status'] === 'complete') {
+            return '';
+        }
+
+        $names = $recovery['plugins'] === [] ? e('unknown plugins') : implode(', ', $recovery['plugins']);
+        return t('ModMenu is still repairing an interrupted change (%s). Try again in a moment.', $names);
+    }
+
+    private static function blockRecovery(array &$recovery, string $status, array $plugins): void
+    {
+        if ($recovery['status'] !== 'failed') {
+            $recovery['status'] = $status;
+        }
+        $recovery['plugins'] = array_values(array_unique(array_merge($recovery['plugins'], $plugins)));
+    }
+
+    private static function pendingRecoveryPlugins(string $dir, array $ids): array
+    {
+        $plugins = [];
+        foreach ($ids as $id) {
+            try {
+                array_push($plugins, ...OperationJournal::load($dir, $id)->locks);
+            } catch (JournalDamaged) {
+                // A journal may be invalid or may have closed since the scan.
+            }
+        }
+        return $plugins;
+    }
+
+    private function assertRecoveryDisabledDirectory(): void
+    {
+        $dir = $this->disabledDir();
+        clearstatcache(true, $dir);
+        $stat = @lstat($dir);
+        // A pending move may have crashed before creating the disabled directory.
+        if ($stat !== false && (($stat['mode'] & 0170000) !== 0040000
+            || (function_exists('posix_geteuid') && $stat['uid'] !== posix_geteuid()))) {
+            throw new JournalDamaged();
+        }
+    }
+
+    private function recoverJournal(string $dir, string $id, array &$recovery): ?string
     {
         $path = $dir . '/' . $id . '.json';
+        $plugins = [];
         $names = '';
         $committed = false;
         try {
             $snapshot = OperationJournal::load($dir, $id);
-            $names = implode(', ', $snapshot->locks);
+            $plugins = $snapshot->locks;
+            $names = implode(', ', $plugins);
             $committed = $snapshot->isCommitted();
-            $keys = array_map(PluginName::key(...), $snapshot->locks);
+            $keys = array_map(PluginName::key(...), $plugins);
             if (array_intersect($keys, array_keys($this->heldLocks)) !== []) {
+                self::blockRecovery($recovery, 'busy', $plugins);
                 return null;
             }
 
@@ -478,24 +537,26 @@ class PluginManager extends Base
                     : t('An interrupted ModMenu change was rolled back: %s.', $names);
             });
         } catch (JournalDamaged) {
+            SecureFile::inspect($dir, true, static fn () => new JournalDamaged());
             clearstatcache(true, $path);
             if (@lstat($path) === false) {
                 return null;
             }
 
-            $failed = true;
+            self::blockRecovery($recovery, 'failed', $plugins);
             return @rename($path, $dir . '/' . $id . '.invalid')
                 ? t('A damaged ModMenu journal was set aside: %s', $id)
                 : t('ModMenu could not set aside a damaged operation journal: %s', $id);
         } catch (\Throwable $e) {
             if ($e instanceof ModMenuException && $e->getCode() === self::PLUGIN_LOCK_BUSY) {
+                self::blockRecovery($recovery, 'busy', $plugins);
                 return null;
             }
 
+            self::blockRecovery($recovery, 'failed', $plugins);
             if ($committed) {
                 return t('An interrupted ModMenu change finished. ModMenu will retry cleanup on the next visit or change: %s', $names);
             }
-            $failed = true;
             return e("Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: %s", $names);
         }
     }

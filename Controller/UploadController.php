@@ -24,9 +24,11 @@ class UploadController extends BaseController
         if ($this->request->isPost()) {
             $this->checkCSRFForm();
             $manager = $this->manager();
-            $messages = $manager->recoverInterrupted($recoveryFailed);
+            $messages = $manager->recoverInterrupted($recovery);
+            $blocked = PluginManager::recoveryBlockMessage($recovery);
+            $recoveryFailed = ($recovery['status'] ?? null) === 'failed';
             $notice = '';
-            if ($messages !== []) {
+            if ($messages !== [] || $blocked !== '') {
                 $success = $this->flash->getMessage('success');
                 $failure = $this->flash->getMessage('failure');
                 $notice = trim($success . ' ' . $failure . ' ' . implode(' ', $messages));
@@ -34,7 +36,7 @@ class UploadController extends BaseController
                 $this->flash->setMessage($recoveryFailed ? 'failure' : 'success', $notice);
             }
 
-            [$message, $uploadFailed] = $this->handleUpload($manager);
+            [$message, $uploadFailed] = $blocked === '' ? $this->handleUpload($manager) : [$blocked, true];
             $message = trim($message . ' ' . $notice);
             if ($uploadFailed || $recoveryFailed) {
                 if ($notice !== '') {
