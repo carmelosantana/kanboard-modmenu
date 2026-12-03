@@ -954,23 +954,225 @@ class PluginManagerTest extends Base
         yield 'missing disabled directory' => ['none', [['rmdir_if_empty', null], $install, ...$switch]];
     }
 
-    public function testCommittedMigrationCanBeFinalizedAgain(): void
+    /** @dataProvider interruptedSteps */
+    public function testRecoveryUndoesEachStepFromEitherState(string $op, bool $done): void
     {
-        $manager = $this->manager;
-        $this->seedPlugin($this->active, 'Foundation', '2.0.0');
-        $this->seedPlugin($this->active, '.modmenu-previous-Foundation', '1.0.0');
-        $dir = $this->root . '/journal';
-        $journal = OperationJournal::begin($dir, ['Foundation']);
-        $journal->record(['op' => 'finalize', 'name' => 'Foundation', 'version' => '2.0.0']);
-        $journal->record(['op' => 'commit']);
-        [$id] = OperationJournal::pending($dir);
-        $finalize = new ReflectionMethod(PluginManager::class, 'finalizeMigration');
+        $dir = $this->recoveryJournalDir();
+        $previous = '.modmenu-previous-Alpha';
+        $step = ['op' => $op] + match ($op) {
+            'rmdir_if_empty' => ['role' => 'disabled'],
+            'remove_copy' => ['name' => 'Alpha', 'role' => 'disabled', 'activated' => false],
+            'restore_previous' => ['name' => 'Alpha', 'parked' => '0123456789abcdef'],
+            'move' => ['name' => 'Alpha', 'from' => 'disabled', 'to' => 'active'],
+            'finalize' => ['name' => 'Alpha', 'version' => '2.0.0'],
+        };
 
-        $finalize->invoke($manager, OperationJournal::load($dir, $id));
+        // Include the gap after activation and before remove_copy is updated.
+        if ($op === 'remove_copy' && $done) {
+            $this->seedPlugin($this->active, 'Alpha', '2.0.0');
+        } elseif ($op === 'move' || $op === 'restore_previous' || $op === 'finalize') {
+            $original = $op === 'move' && $done ? $this->disabled : $this->active;
+            $this->seedPlugin($original, 'Alpha', $op === 'restore_previous' && $done ? '2.0.0' : '1.0.0');
+            if ($done && ($op === 'restore_previous' || $op === 'finalize')) {
+                $this->seedPlugin($this->active, $previous, '1.0.0');
+            }
+        } elseif ($op === 'rmdir_if_empty' && ! $done) {
+            rmdir($this->disabled);
+        }
+
+        OperationJournal::begin($dir, ['Alpha'])->record($step);
+
+        $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha.'], $this->manager->recoverInterrupted());
+        $this->assertSame([], OperationJournal::pending($dir));
+        $this->assertDirectoryDoesNotExist($this->disabled . '/Alpha');
+        if ($op === 'move' || $op === 'restore_previous' || $op === 'finalize') {
+            $this->assertSame('1.0.0', $this->manager->installedMap()['Alpha']['version']);
+            $this->assertSame('active', $this->manager->installedMap()['Alpha']['status']);
+            $this->assertSame($op === 'finalize' && $done, is_dir($this->active . '/' . $previous));
+        } else {
+            $this->assertDirectoryDoesNotExist($this->active . '/Alpha');
+        }
+        $this->assertSame($op !== 'rmdir_if_empty', is_dir($this->disabled));
+    }
+
+    public static function interruptedSteps(): iterable
+    {
+        foreach (['rmdir_if_empty', 'remove_copy', 'restore_previous', 'move', 'finalize'] as $op) {
+            yield "$op pending" => [$op, false];
+            yield "$op applied" => [$op, true];
+        }
+    }
+
+    private function recoveryJournalDir(): string
+    {
+        $this->container['modMenuPrivateStateDir'] = $this->root . '/state';
+        mkdir($this->root . '/state', 0700);
+        return OperationJournal::defaultDir($this->container);
+    }
+
+    private function journalInterruptedMove(): string
+    {
+        $dir = $this->recoveryJournalDir();
+        $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
+        OperationJournal::begin($dir, ['Alpha', 'Beta'])
+            ->record(['op' => 'move', 'name' => 'Alpha', 'from' => 'disabled', 'to' => 'active']);
+        return $dir;
+    }
+
+    public function testRecoveryTwiceIsIdempotent(): void
+    {
+        $dir = $this->journalInterruptedMove();
+        [$id] = OperationJournal::pending($dir);
+        $journal = OperationJournal::load($dir, $id);
+        // A previous recovery already moved Alpha back and removed the freshly installed Beta.
+        rename($this->disabled . '/Alpha', $this->active . '/Alpha');
+        $journal->record(['op' => 'remove_copy', 'name' => 'Beta', 'role' => 'disabled', 'activated' => false]);
+        $journal->record(['op' => 'move', 'name' => 'Beta', 'from' => 'active', 'to' => 'disabled']);
+
+        $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted());
+        $this->assertSame([], $this->manager->recoverInterrupted());
+        $this->assertSame([], OperationJournal::pending($dir));
+        $this->assertSame(['Alpha'], array_keys($this->manager->installedMap()));
+        $this->assertDirectoryExists($this->active . '/Alpha');
+    }
+
+    public function testLiveOperationIsSkipped(): void
+    {
+        $dir = $this->journalInterruptedMove();
+        $before = OperationJournal::pending($dir);
+        $holder = (new PluginManager($this->container))->setDirectories($this->active, $this->disabled);
+        $holder->withPluginLocks(['Beta'], function () use ($dir, $before): void {
+            $this->assertSame([], $this->manager->recoverInterrupted());
+            $this->assertSame($before, OperationJournal::pending($dir));
+            $this->assertDirectoryExists($this->disabled . '/Alpha');
+        });
+        $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted());
+    }
+
+    public function testConcurrentRecoveryRunsOnce(): void
+    {
+        $dir = $this->journalInterruptedMove();
+        $before = OperationJournal::pending($dir);
+        $lock = fopen($dir . '/.recover.lock', 'x');
+        chmod($dir . '/.recover.lock', 0600);
+        try {
+            $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
+            $this->assertSame([], $this->manager->recoverInterrupted());
+            $this->assertSame($before, OperationJournal::pending($dir));
+            $this->assertDirectoryExists($this->disabled . '/Alpha');
+        } finally {
+            fclose($lock);
+        }
+        $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted());
+    }
+
+    public function testFailedUndoKeepsTheJournal(): void
+    {
+        $dir = $this->journalInterruptedMove();
+        [$id] = OperationJournal::pending($dir);
+        OperationJournal::load($dir, $id)
+            ->record(['op' => 'remove_copy', 'name' => 'Beta', 'role' => 'disabled', 'activated' => false]);
+        $this->seedPlugin($this->disabled, 'Beta', '1.0.0');
+        $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['removeTree', 'quarantinePluginCopy'])->getMock();
+        $manager->setDirectories($this->active, $this->disabled);
+        $manager->expects($this->once())->method('removeTree')->with($this->disabled . '/Beta')->willReturn(false);
+        $manager->expects($this->once())->method('quarantinePluginCopy')->with($this->disabled . '/Beta')->willReturn(false);
+
+        $this->assertSame(["Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: Alpha, Beta"], $manager->recoverInterrupted());
+        $this->assertSame([$id], OperationJournal::pending($dir));
+        $this->assertDirectoryExists($this->disabled . '/Beta');
+        $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted());
+        $this->assertDirectoryExists($this->active . '/Alpha');
+        $this->assertDirectoryDoesNotExist($this->disabled . '/Beta');
+        $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public function testInvalidJournalIsReportedNotRun(): void
+    {
+        $dir = $this->journalInterruptedMove();
+        [$id] = OperationJournal::pending($dir);
+        $path = $dir . '/' . $id . '.json';
+        $data = json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
+        $data['steps'][] = ['op' => 'remove_copy', 'name' => '../Alpha', 'role' => 'disabled', 'activated' => false];
+        file_put_contents($path, json_encode($data, JSON_THROW_ON_ERROR));
+
+        $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted());
+        $this->assertSame([], OperationJournal::pending($dir));
+        $this->assertFileExists($dir . '/' . $id . '.invalid');
+        $this->assertDirectoryExists($this->disabled . '/Alpha');
+        $this->assertDirectoryDoesNotExist($this->active . '/Alpha');
+    }
+
+    public function testCommittedJournalIsFinishedNotUndone(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $this->seedPlugin($this->active, 'Alpha', '2.0.0');
+        $this->seedPlugin($this->active, '.modmenu-previous-Alpha', '1.0.0');
+        $this->seedPlugin($this->active, 'Beta', '3.0.0');
+        $journal = OperationJournal::begin($dir, ['Alpha', 'Beta']);
+        $journal->record(['op' => 'restore_previous', 'name' => 'Alpha', 'parked' => '0123456789abcdef']);
+        $journal->record(['op' => 'finalize', 'name' => 'Alpha', 'version' => '2.0.0']);
+        $journal->record(['op' => 'finalize', 'name' => 'Beta', 'version' => '3.0.0']);
+        $journal->record(['op' => 'commit']);
+
+        $this->manager->recoverInterrupted();
+        $this->assertDirectoryDoesNotExist($this->active . '/.modmenu-previous-Alpha');
+        $this->assertSame(['Alpha' => '2.0.0', 'Beta' => '3.0.0'], array_map(
+            static fn (array $plugin): string => $plugin['version'],
+            $this->manager->installedMap()
+        ));
+        $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public function testFinalizeFailureAfterCommitSaysTheMigrationWentThrough(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
+        $this->seedPlugin($this->disabled, 'Harbor', '2.0.0', ['requires' => [['plugin' => 'Foundation', 'min_version' => '2.0.0']]]);
+        $this->seedPlugin($this->active, 'Foundation', '1.0.0');
+        $url = 'https://x/foundation.zip';
+        $zip = $this->makeZip('Foundation', '2.0.0');
+        $catalog = ['Foundation' => ['download' => $url, 'version' => '2.0.0', 'sha256' => hash_file('sha256', $zip)]];
+        $metadata = $this->active . '/Foundation/plugin.json';
+        $manager = (new MigrationTestPluginManager($this->container))->setDirectories($this->active, $this->disabled);
+        $manager->setArchiveDownloader($this->createConfiguredMock(ArchiveDownloader::class, ['download' => $zip]));
+        $savedMetadata = null;
+        $manager->onJournalRecorded = static function (array $step) use ($metadata, &$savedMetadata): void {
+            if ($step['op'] === 'commit') {
+                // Fail PluginSwap's version check deterministically, even when running as root.
+                $savedMetadata = file_get_contents($metadata);
+                file_put_contents($metadata, '{}');
+            }
+        };
+
+        $this->assertSame('Harbor', $manager->migrate('ShadcnTheme', $catalog, true));
+        $this->assertSame('The migration finished. ModMenu will retry cleanup on the next visit or change.', $manager->migrationCleanupWarning());
+        $this->assertDirectoryExists($this->active . '/Harbor');
+        $this->assertDirectoryExists($this->disabled . '/ShadcnTheme');
+        [$id] = OperationJournal::pending($dir);
+        $this->assertTrue(OperationJournal::load($dir, $id)->isCommitted());
+        $this->assertDirectoryExists($this->active . '/.modmenu-previous-Foundation');
+
+        file_put_contents($metadata, $savedMetadata);
+        $manager->recoverInterrupted();
         $this->assertDirectoryDoesNotExist($this->active . '/.modmenu-previous-Foundation');
-        $finalize->invoke($manager, OperationJournal::load($dir, $id));
         $this->assertSame('2.0.0', $manager->installedMap()['Foundation']['version']);
-        $journal->close();
+        $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public function testStrayTmpIsRemoved(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        mkdir($dir, 0700);
+        $old = $dir . '/0123456789abcdef.json.tmp';
+        $recent = $dir . '/fedcba9876543210.json.tmp';
+        touch($old, time() - 3601);
+        touch($recent);
+
+        $this->assertSame([], $this->manager->recoverInterrupted());
+        $this->assertFileDoesNotExist($old);
+        $this->assertFileExists($recent);
     }
 
     public function testMigrationCloseFailureAfterSuccessfulUndoReportsCompleteRollback(): void

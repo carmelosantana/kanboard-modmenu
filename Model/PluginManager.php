@@ -3,6 +3,7 @@
 namespace Kanboard\Plugin\ModMenu\Model;
 
 use Kanboard\Core\Base;
+use Kanboard\Plugin\ModMenu\Exception\JournalDamaged;
 use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
 use Kanboard\Plugin\ModMenu\Exception\PrivateStateDamaged;
 
@@ -30,6 +31,8 @@ class PluginManager extends Base
     const INSTALLED_DUPLICATE = 'Two installed folders share the name %s; remove one first';
     const NOT_LISTED = '%s is not listed by this private source';
 
+    private const PLUGIN_LOCK_BUSY = 2;
+
     /** @var string */
     private $activeDir;
 
@@ -41,6 +44,8 @@ class PluginManager extends Base
     private array $catalog = [];
 
     private ?MutationGuard $guard = null;
+
+    private bool $migrationCleanupPending = false;
 
     /** @var array<string, resource> Plugin locks held by withPluginLocks, keyed by PluginName::key(). */
     private array $heldLocks = [];
@@ -276,6 +281,7 @@ class PluginManager extends Base
      */
     public function migrate(string $old, array $catalog, bool $dependenciesConfirmed = false, ?string $confirmedDigest = null, ?MutationGuard $guard = null): string
     {
+        $this->migrationCleanupPending = false;
         $this->setCatalog($catalog, $guard ?? $this->guard);
         $this->guard()->assertCanStart();
         $this->guardName($old);
@@ -377,8 +383,130 @@ class PluginManager extends Base
 
         // The commit marker is durable. Cleanup failures leave the journal for finalization.
         $this->journalRecorded(['op' => 'commit']);
-        $this->finalizeMigration($journal);
-        $journal->close();
+        try {
+            $this->finalizeMigration($journal);
+            $journal->close();
+        } catch (\Throwable) {
+            $this->migrationCleanupPending = true;
+        }
+    }
+
+    public function migrationCleanupWarning(): string
+    {
+        return $this->migrationCleanupPending
+            ? t('The migration finished. ModMenu will retry cleanup on the next visit or change.')
+            : '';
+    }
+
+    /** @return list<string> Recovery notices for the current request. */
+    public function recoverInterrupted(): array
+    {
+        $dir = OperationJournal::defaultDir($this->container);
+        $damaged = static fn () => new JournalDamaged();
+        $lockFailed = static fn () => new ModMenuException(t('ModMenu could not lock its operation journal for recovery.'));
+        try {
+            if (SecureFile::inspect($dir, true, $damaged) === null) {
+                return [];
+            }
+            $lock = SecureFile::openLockFile($dir . '/.recover.lock', $damaged, $lockFailed);
+            try {
+                if (! @flock($lock, LOCK_EX | LOCK_NB, $wouldBlock)) {
+                    if ($wouldBlock) {
+                        return [];
+                    }
+                    throw $lockFailed();
+                }
+
+                $messages = [];
+                foreach (OperationJournal::pending($dir) as $id) {
+                    $message = $this->recoverJournal($dir, $id);
+                    if ($message !== null) {
+                        $messages[] = $message;
+                    }
+                }
+                $this->removeStaleJournalTemps($dir);
+                return $messages;
+            } finally {
+                fclose($lock);
+            }
+        } catch (ModMenuException $e) {
+            return [$e->getMessage()];
+        }
+    }
+
+    private function recoverJournal(string $dir, string $id): ?string
+    {
+        $path = $dir . '/' . $id . '.json';
+        $names = '';
+        $committed = false;
+        try {
+            $snapshot = OperationJournal::load($dir, $id);
+            $names = implode(', ', $snapshot->locks);
+            $committed = $snapshot->isCommitted();
+            $keys = array_map(PluginName::key(...), $snapshot->locks);
+            if (array_intersect($keys, array_keys($this->heldLocks)) !== []) {
+                return null;
+            }
+
+            return $this->withPluginLocks($snapshot->locks, function () use ($dir, $id, $snapshot, $names, $keys, &$committed): string {
+                // The writer may have published new steps or closed the journal since the scan.
+                $journal = OperationJournal::load($dir, $id);
+                if ($journal->locks !== $snapshot->locks) {
+                    throw new JournalDamaged();
+                }
+                foreach ($journal->steps() as $step) {
+                    if (isset($step['name']) && ! in_array(PluginName::key($step['name']), $keys, true)) {
+                        throw new JournalDamaged();
+                    }
+                }
+
+                $committed = $journal->isCommitted();
+                if ($committed) {
+                    $this->finalizeMigration($journal);
+                } else {
+                    foreach (array_reverse($journal->steps()) as $step) {
+                        $this->undoStep($step);
+                    }
+                }
+                $journal->close();
+
+                return $committed
+                    ? t('An interrupted ModMenu change was finished: %s.', $names)
+                    : t('An interrupted ModMenu change was rolled back: %s.', $names);
+            });
+        } catch (JournalDamaged) {
+            clearstatcache(true, $path);
+            if (@lstat($path) === false) {
+                return null;
+            }
+
+            return @rename($path, $dir . '/' . $id . '.invalid')
+                ? t('A damaged ModMenu journal was set aside: %s', $id)
+                : t('ModMenu could not set aside a damaged operation journal: %s', $id);
+        } catch (\Throwable $e) {
+            if ($e instanceof ModMenuException && $e->getCode() === self::PLUGIN_LOCK_BUSY) {
+                return null;
+            }
+
+            return $committed
+                ? t('An interrupted ModMenu change finished. ModMenu will retry cleanup on the next visit or change: %s', $names)
+                : e("Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: %s", $names);
+        }
+    }
+
+    private function removeStaleJournalTemps(string $dir): void
+    {
+        $cutoff = time() - 3600;
+        foreach (@scandir($dir) ?: [] as $file) {
+            if (preg_match('/\A[0-9a-f]{16}\.json\.tmp\z/', $file) !== 1) {
+                continue;
+            }
+            $path = $dir . '/' . $file;
+            $stat = @lstat($path);
+            if ($stat !== false && $stat['mtime'] < $cutoff) {
+                @unlink($path);
+            }
+        }
     }
 
     private function finalizeMigration(OperationJournal $journal): void
@@ -430,7 +558,11 @@ class PluginManager extends Base
         switch ($step['op']) {
             case 'rmdir_if_empty':
                 $dir = $dirs[$step['role']];
-                if (is_dir($dir) && @scandir($dir) === ['.', '..'] && ! @rmdir($dir) && is_dir($dir)) {
+                if (! is_dir($dir)) {
+                    return;
+                }
+                $entries = @scandir($dir);
+                if ($entries === false || ($entries === ['.', '..'] && ! @rmdir($dir) && is_dir($dir))) {
                     throw new ModMenuException(t('Could not remove the target directory.'));
                 }
                 return;
@@ -454,7 +586,11 @@ class PluginManager extends Base
                 $name = $step['name'];
                 $from = $dirs[$step['from']];
                 $to = $dirs[$step['to']];
-                if (! is_dir($to . '/' . $name)) {
+                if (is_dir($to . '/' . $name)) {
+                    return;
+                }
+                // A fresh install might never have reached disk, or a prior undo removed it.
+                if (@lstat($from . '/' . $name) !== false || @lstat($to . '/' . $name) !== false) {
                     $this->move($name, $from, $to);
                 }
                 return;
@@ -943,9 +1079,10 @@ class PluginManager extends Base
 
         if (! @flock($lock, LOCK_EX | LOCK_NB, $wouldBlock)) {
             fclose($lock);
-            throw new ModMenuException($wouldBlock
-                ? t('%s is busy with another ModMenu action. Try again in a moment.', $name)
-                : t('Could not lock "%s" for installation.', $name));
+            if ($wouldBlock) {
+                throw new ModMenuException(t('%s is busy with another ModMenu action. Try again in a moment.', $name), self::PLUGIN_LOCK_BUSY);
+            }
+            throw new ModMenuException(t('Could not lock "%s" for installation.', $name));
         }
 
         return $lock;

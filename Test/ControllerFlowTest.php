@@ -7,6 +7,7 @@ use Kanboard\Plugin\ModMenu\Controller\ModMenuController;
 use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
 use Kanboard\Plugin\ModMenu\Model\ArchiveDownloader;
 use Kanboard\Plugin\ModMenu\Model\GithubUrl;
+use Kanboard\Plugin\ModMenu\Model\OperationJournal;
 use Kanboard\Plugin\ModMenu\Model\PrivateState;
 use Kanboard\Plugin\ModMenu\Model\PluginManager;
 use Kanboard\Plugin\ModMenu\Model\SourceRepository;
@@ -699,6 +700,80 @@ class ControllerFlowTest extends Base
     }
 
     // ── Installed tab: requirement states ─────────────────────────────────
+
+    private function interruptedChangeFixture(): PluginManager
+    {
+        $manager = $this->migrationFixture();
+        $root = $this->migrationFixtureRoot;
+        $this->container['modMenuPrivateStateDir'] = $root . '/state';
+        mkdir($root . '/state', 0700);
+        mkdir($root . '/disabled');
+        rename($root . '/active/ShadcnTheme', $root . '/disabled/ShadcnTheme');
+        OperationJournal::begin(OperationJournal::defaultDir($this->container), ['ShadcnTheme'])
+            ->record(['op' => 'move', 'name' => 'ShadcnTheme', 'from' => 'disabled', 'to' => 'active']);
+        return $manager;
+    }
+
+    public function testShowRollsBackAndFlashes(): void
+    {
+        $manager = $this->interruptedChangeFixture();
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET']);
+        $controller = $this->controller($manager);
+        $controller->afterCatalogResult = fn () => $this->fail('Installed fetched the catalog during recovery.');
+
+        $controller->show();
+
+        $this->assertSame('active', $manager->installedMap()['ShadcnTheme']['status']);
+        $this->assertSame([], OperationJournal::pending(OperationJournal::defaultDir($this->container)));
+        $this->assertContains('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes);
+    }
+
+    public function testDirectoryRecoversBeforeFetching(): void
+    {
+        $manager = $this->interruptedChangeFixture();
+        $this->container['modMenuDirectoryDownloader'] = new ArchiveDownloader(
+            static fn () => ['140.82.112.3'],
+            function ($url, $address, $header, $write) use ($manager) {
+                $this->assertSame('active', $manager->installedMap()['ShadcnTheme']['status']);
+                $write(null, '[]');
+                return [200, null];
+            }
+        );
+
+        $this->controller($manager)->directory();
+
+        $this->assertSame([], OperationJournal::pending(OperationJournal::defaultDir($this->container)));
+        $this->assertContains('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes);
+    }
+
+    public function testPostActionRecoversFirst(): void
+    {
+        $manager = $this->interruptedChangeFixture();
+        $this->post(['name' => 'ShadcnTheme']);
+
+        // Disable would fail if ShadcnTheme were still parked by the interrupted change.
+        $this->controller($manager)->disable();
+
+        $this->assertSame('disabled', $manager->installedMap()['ShadcnTheme']['status']);
+        $this->assertSame([], OperationJournal::pending(OperationJournal::defaultDir($this->container)));
+        $this->assertStringContainsString('Plugin disabled.', $this->flashes['success']);
+        $this->assertStringContainsString('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes['success']);
+    }
+
+    public function testInvalidCsrfDoesNotRecoverOnPost(): void
+    {
+        $manager = $this->interruptedChangeFixture();
+        $this->post(['name' => 'ShadcnTheme', 'csrf_token' => 'bad']);
+
+        try {
+            $this->controller($manager)->disable();
+            $this->fail('Expected an invalid CSRF token to block the request.');
+        } catch (AccessForbiddenException) {
+            $this->assertSame('disabled', $manager->installedMap()['ShadcnTheme']['status']);
+            $this->assertCount(1, OperationJournal::pending(OperationJournal::defaultDir($this->container)));
+            $this->assertSame([], $this->flashes);
+        }
+    }
 
     public function testInstalledTabShowsAMetRequirementAsAGreenCheck()
     {

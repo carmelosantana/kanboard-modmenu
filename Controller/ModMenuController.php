@@ -25,6 +25,8 @@ use Kanboard\Plugin\ModMenu\Exception\PrivateStateDamaged;
  */
 class ModMenuController extends BaseController
 {
+    private string $recoveryNotice = '';
+
     private function requireAdmin(): void
     {
         if (! $this->userSession->isAdmin()) {
@@ -37,6 +39,42 @@ class ModMenuController extends BaseController
         return new PluginManager($this->container);
     }
 
+    private function recoverAndFlash(PluginManager $manager): void
+    {
+        $this->recoveryNotice = implode(' ', $manager->recoverInterrupted());
+        if ($this->recoveryNotice !== '') {
+            // A redirected change can already have an outcome waiting to be displayed.
+            $success = $this->flash->getMessage('success');
+            $failure = $this->flash->getMessage('failure');
+            if ($success === '' && $failure !== '') {
+                $this->flashFailure($failure);
+            } else {
+                $this->flashSuccess($success);
+            }
+        }
+    }
+
+    private function recoverBeforeChange(): void
+    {
+        if ($this->request->isPost()) {
+            $this->recoverAndFlash($this->manager());
+        }
+    }
+
+    private function flashSuccess(string $message): void
+    {
+        $this->flash->success(trim($message . ' ' . $this->recoveryNotice));
+    }
+
+    private function flashFailure(string $message): void
+    {
+        if ($this->recoveryNotice !== '') {
+            // Kanboard displays just one flash and gives success precedence.
+            $this->flash->getMessage('success');
+        }
+        $this->flash->failure(trim($message . ' ' . $this->recoveryNotice));
+    }
+
     private function backToInstalled()
     {
         $this->response->redirect($this->helper->url->to('ModMenuController', 'show', ['plugin' => 'ModMenu']));
@@ -46,6 +84,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $manager = $this->manager();
+        $this->recoverAndFlash($manager);
 
         // Classify each installed plugin's deps against install state only
         // (empty catalog → no network on the Installed tab; the Install/Enable
@@ -102,11 +141,12 @@ class ModMenuController extends BaseController
     public function directory()
     {
         $this->requireAdmin();
+        $manager = $this->manager();
+        $this->recoverAndFlash($manager);
         $result = (new DirectoryClient($this->container))->fetchAll();
 
         // Show declared conflicts and replacements alongside active conflicts.
         // Install/enable asks before acting on active conflicts.
-        $manager = $this->manager();
         foreach ($result['plugins'] as &$p) {
             $declared = $p['conflicts'] ?? [];
             $replaces = $p['replaces'] ?? [];
@@ -281,6 +321,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
+        $this->recoverBeforeChange();
         $url = $this->postValue('url');
         $this->changeSources(fn (SourceRepository $r) => $r->addSource($url), t('Source added.'));
     }
@@ -318,6 +359,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkRemovalConfirmation();
+        $this->recoverBeforeChange();
         $url = $this->postValue('url');
         $this->changeSources(fn (SourceRepository $r) => $r->removeSource($url), t('Source removed.'));
     }
@@ -331,6 +373,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
+        $this->recoverBeforeChange();
         $url = trim($this->postValue('url'));
         $ref = trim($this->postValue('token_ref'));
 
@@ -362,6 +405,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkRemovalConfirmation();
+        $this->recoverBeforeChange();
         $id = $this->postValue('id');
         $this->changeSources(fn (SourceRepository $r) => $r->removePrivateSource($id), t('Private source removed.'));
     }
@@ -379,9 +423,9 @@ class ModMenuController extends BaseController
     {
         try {
             $change(new SourceRepository($this->container));
-            $this->flash->success($successMessage);
+            $this->flashSuccess($successMessage);
         } catch (ModMenuException $e) {
-            $this->flash->failure($e->getMessage());
+            $this->flashFailure($e->getMessage());
         }
         $this->backToSources();
     }
@@ -391,6 +435,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
+        $this->recoverBeforeChange();
         $name = $this->postValue('name');
         $sourceId = $this->postValue('source_id');
         $this->runAndFlash(
@@ -405,6 +450,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
+        $this->recoverBeforeChange();
         $name = $this->postValue('name');
         $this->runAndFlash(fn (PluginManager $m) => $m->unbind($name), t('%s unbound.', $name));
         $this->backToSources();
@@ -415,6 +461,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
+        $this->recoverBeforeChange();
         $name = $this->postValue('name');
         $sourceId = $this->postValue('source_id');
         $this->runAndFlash(
@@ -458,11 +505,12 @@ class ModMenuController extends BaseController
         }
 
         $this->checkCSRFForm();
+        $this->recoverBeforeChange();
         try {
             (new CatalogLock(PrivateState::defaultDir($this->container)))->exclusive(static fn () => $state->reset());
-            $this->flash->success(t('Private state reset.'));
+            $this->flashSuccess(t('Private state reset.'));
         } catch (ModMenuException $e) {
-            $this->flash->failure($e->getMessage());
+            $this->flashFailure($e->getMessage());
         }
         $this->backToSources();
     }
@@ -490,7 +538,7 @@ class ModMenuController extends BaseController
             $successor = $manager->migrationSuccessor($name, $catalog);
             $this->renderMigrationConfirmation($name, $successor, $catalog, $manager->migrationCheck($name, $successor, $catalog));
         } catch (ModMenuException $e) {
-            $this->flash->failure($e->getMessage());
+            $this->flashFailure($e->getMessage());
             $this->backToInstalled();
         }
     }
@@ -529,8 +577,9 @@ class ModMenuController extends BaseController
 
     private function doMigrate(): void
     {
-        $name = $this->postValue('name');
         $manager = $this->manager();
+        $this->recoverAndFlash($manager);
+        $name = $this->postValue('name');
 
         try {
             [$catalog, $guard] = $this->guardedCatalog();
@@ -541,7 +590,7 @@ class ModMenuController extends BaseController
             }
             $digest = $this->request->getRawValue('plan_digest');
             if (! is_string($digest) || ! hash_equals($check['plan_digest'], $digest)) {
-                $this->flash->failure(t(PluginManager::MIGRATION_PLAN_CHANGED_MESSAGE));
+                $this->flashFailure(t(PluginManager::MIGRATION_PLAN_CHANGED_MESSAGE));
                 $this->renderMigrationConfirmation($name, $successor, $catalog, $check);
                 return;
             }
@@ -564,13 +613,14 @@ class ModMenuController extends BaseController
                     throw $e;
                 }
                 $successor = $manager->migrationSuccessor($name, $catalog);
-                $this->flash->failure($e->getMessage());
+                $this->flashFailure($e->getMessage());
                 $this->renderMigrationConfirmation($name, $successor, $catalog, $manager->migrationCheck($name, $successor, $catalog));
                 return;
             }
-            $this->flash->success(t('Migrated %s to %s. %s stays installed but disabled.', $name, $successor, $name));
+            $message = t('Migrated %s to %s. %s stays installed but disabled.', $name, $successor, $name);
+            $this->flashSuccess(trim($message . ' ' . $manager->migrationCleanupWarning()));
         } catch (ModMenuException $e) {
-            $this->flash->failure($e->getMessage());
+            $this->flashFailure($e->getMessage());
         }
         $this->backToInstalled();
     }
@@ -579,6 +629,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
+        $this->recoverBeforeChange();
         $name = $this->postValue('name');
         $guarded = $this->guardedCatalogOrRefuse(false);
         if ($guarded === null) {
@@ -595,6 +646,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
+        $this->recoverBeforeChange();
         $this->runAndFlash(fn (PluginManager $m) => $m->disable($this->postValue('name')), t('Plugin disabled.'));
         $this->backToInstalled();
     }
@@ -603,6 +655,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkRemovalConfirmation();
+        $this->recoverBeforeChange();
         $this->runAndFlash(fn (PluginManager $m) => $m->uninstall($this->postValue('name')), t('Plugin removed.'));
         $this->backToInstalled();
     }
@@ -611,6 +664,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
+        $this->recoverBeforeChange();
         $name   = $this->postValue('name');
         $target = $this->postValue('archive_url');
 
@@ -650,6 +704,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
+        $this->recoverBeforeChange();
         $name    = $this->postValue('name');
         $action  = $this->postValue('action') === 'install' ? 'install' : 'enable';
         $manager = $this->manager();
@@ -667,7 +722,7 @@ class ModMenuController extends BaseController
 
         if ($this->postValue('decision') !== 'confirm') {
             $conflicts = $manager->activeConflicts($name, $declared, $replaces);
-            $this->flash->failure(t('%s stays inactive until %s is disabled.', $name, implode(', ', $conflicts)));
+            $this->flashFailure(t('%s stays inactive until %s is disabled.', $name, implode(', ', $conflicts)));
             $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
             return;
         }
@@ -677,12 +732,12 @@ class ModMenuController extends BaseController
         $conflictsBefore = $manager->activeConflicts($name, $declared, $replaces);
         $digest = $this->request->getRawValue('plan_digest');
         if (! is_string($digest)) {
-            $this->flash->failure(t('The dependency plan changed; try again.'));
+            $this->flashFailure(t('The dependency plan changed; try again.'));
             $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
             return;
         }
         if ($check['blocked']) {
-            $this->flash->failure(t('"%s" has requirements that cannot be installed automatically. Install them manually first.', $name) . self::unresolvableNote($check['plan']));
+            $this->flashFailure(t('"%s" has requirements that cannot be installed automatically. Install them manually first.', $name) . self::unresolvableNote($check['plan']));
             $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
             return;
         }
@@ -695,7 +750,7 @@ class ModMenuController extends BaseController
             $stillActive = $manager->activeConflicts($name, $declared, $replaces);
             $leftDisabled = array_values(array_diff($conflictsBefore, $stillActive));
             $prefix = $leftDisabled === [] ? '' : t('Disabled %s.', implode(', ', $leftDisabled)) . ' ';
-            $this->flash->failure($prefix . $e->getMessage());
+            $this->flashFailure($prefix . $e->getMessage());
             $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
             return;
         }
@@ -707,7 +762,7 @@ class ModMenuController extends BaseController
             : ($withDependencies ? t('Plugin and its dependencies enabled.') : t('Plugin enabled.'));
         $warning = $manager->conflictWarning($name);
         $message = $notice === '' ? $success : $notice . ' ' . $success;
-        $this->flash->success($warning === '' ? $message : $message . ' ' . $warning);
+        $this->flashSuccess($warning === '' ? $message : $message . ' ' . $warning);
         $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
     }
 
@@ -719,6 +774,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
+        $this->recoverBeforeChange();
         $guarded = $this->guardedCatalogOrRefuse(true);
         if ($guarded === null) {
             return;
@@ -727,7 +783,7 @@ class ModMenuController extends BaseController
         try {
             $result = $this->manager()->updateAll($catalog, $guard);
         } catch (ModMenuException $e) {
-            $this->flash->failure($e->getMessage());
+            $this->flashFailure($e->getMessage());
             $this->backToDirectory();
             return;
         }
@@ -751,11 +807,11 @@ class ModMenuController extends BaseController
 
         // Core renders only one flash (success wins), so a partial run is one failure message.
         if ($parts === []) {
-            $this->flash->success(t('Everything is up to date.'));
+            $this->flashSuccess(t('Everything is up to date.'));
         } elseif ($result['failed'] !== []) {
-            $this->flash->failure(implode(' ', $parts));
+            $this->flashFailure(implode(' ', $parts));
         } else {
-            $this->flash->success(implode(' ', $parts));
+            $this->flashSuccess(implode(' ', $parts));
         }
 
         in_array(PluginManager::SELF, $updated, true) ? $this->backToInstalled() : $this->backToDirectory();
@@ -769,17 +825,18 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
+        $this->recoverBeforeChange();
         $this->csrfFormChecked = true;
         $toDirectory = $this->postValue('back') === 'browse';
         $names = $this->request->getRawValue('names') ?? [];
         $names = is_array($names) ? array_values(array_filter($names, 'is_string')) : [];
         if (count($names) > self::MAX_SELECTED) {
-            $this->flash->failure(t('Select at most %d plugins at a time.', self::MAX_SELECTED));
+            $this->flashFailure(t('Select at most %d plugins at a time.', self::MAX_SELECTED));
             $toDirectory ? $this->backToDirectory() : $this->backToInstalled();
             return;
         }
         if ($names === []) {
-            $this->flash->failure(t('Select at least one plugin.'));
+            $this->flashFailure(t('Select at least one plugin.'));
             $toDirectory ? $this->backToDirectory() : $this->backToInstalled();
             return;
         }
@@ -791,7 +848,7 @@ class ModMenuController extends BaseController
         try {
             $result = $this->manager()->applySelected($names, $catalog, $guard);
         } catch (ModMenuException $e) {
-            $this->flash->failure($e->getMessage());
+            $this->flashFailure($e->getMessage());
             $toDirectory ? $this->backToDirectory() : $this->backToInstalled();
             return;
         }
@@ -820,9 +877,9 @@ class ModMenuController extends BaseController
 
         // Core renders one flash (success wins): anything not done makes the whole report a failure.
         if ($result['skipped'] !== [] || $result['failed'] !== []) {
-            $this->flash->failure(implode(' ', $parts));
+            $this->flashFailure(implode(' ', $parts));
         } else {
-            $this->flash->success(implode(' ', $parts));
+            $this->flashSuccess(implode(' ', $parts));
         }
         ($toDirectory && ! $selfUpdated) ? $this->backToDirectory() : $this->backToInstalled();
     }
@@ -839,6 +896,7 @@ class ModMenuController extends BaseController
             $this->doMigrate();
             return;
         }
+        $this->recoverBeforeChange();
         $name   = $this->postValue('name');
         $action = $this->postValue('action') === 'install' ? 'install' : 'enable';
 
@@ -860,7 +918,7 @@ class ModMenuController extends BaseController
         // The conflict prompt must not be bypassable by posting here directly.
         $conflicts = $manager->activeConflicts($name, $entry['conflicts'] ?? [], $entry['replaces'] ?? []);
         if ($conflicts !== []) {
-            $this->flash->failure(t('%s conflicts with %s. Disable them first.', $name, implode(', ', $conflicts)));
+            $this->flashFailure(t('%s conflicts with %s. Disable them first.', $name, implode(', ', $conflicts)));
             $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
             return;
         }
@@ -869,7 +927,7 @@ class ModMenuController extends BaseController
         // submit (TOCTOU): if a requirement is no longer auto-resolvable, refuse
         // rather than run a plan that resolveAndActivate would abort on anyway.
         if ($check['blocked']) {
-            $this->flash->failure(t('"%s" has requirements that can no longer be installed automatically. Install them manually first.', $name) . self::unresolvableNote($check['plan']));
+            $this->flashFailure(t('"%s" has requirements that can no longer be installed automatically. Install them manually first.', $name) . self::unresolvableNote($check['plan']));
             $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
             return;
         }
@@ -889,6 +947,7 @@ class ModMenuController extends BaseController
     {
         $this->requireAdmin();
         $this->checkCSRFForm();
+        $this->recoverBeforeChange();
         $expected = $this->postValue('name');
         $guarded = $this->guardedCatalogOrRefuse(true);
         if ($guarded === null) {
@@ -900,7 +959,7 @@ class ModMenuController extends BaseController
         }
         $url = (string) (self::catalogEntry($catalog, $expected)['download'] ?? '');
         if ($expected === '' || $url === '') {
-            $this->flash->failure(t('This plugin is not in the directory.'));
+            $this->flashFailure(t('This plugin is not in the directory.'));
             $this->backToDirectory();
             return;
         }
@@ -909,7 +968,7 @@ class ModMenuController extends BaseController
             $manager->setCatalog($catalog, $guard);
             $name = $manager->installFromUrl($url, $expected);
         } catch (ModMenuException $e) {
-            $this->flash->failure($e->getMessage());
+            $this->flashFailure($e->getMessage());
             $this->backToDirectory();
             return;
         }
@@ -918,13 +977,13 @@ class ModMenuController extends BaseController
             // The files on disk are now the new ModMenu: use only classes this
             // request already loaded (no conflict warning, no new models).
             $version = (string) PluginSwap::readVersion(PLUGINS_DIR . '/' . PluginManager::SELF);
-            $this->flash->success(t('ModMenu updated to %s. The previous copy is removed once the new version has loaded.', $version));
+            $this->flashSuccess(t('ModMenu updated to %s. The previous copy is removed once the new version has loaded.', $version));
             $this->backToInstalled();
             return;
         }
 
         $warning = $manager->conflictWarning($name);
-        $this->flash->success($warning === '' ? t('Plugin updated.') : t('Plugin updated.') . ' ' . $warning);
+        $this->flashSuccess($warning === '' ? t('Plugin updated.') : t('Plugin updated.') . ' ' . $warning);
         $this->backToDirectory();
     }
 
@@ -962,7 +1021,7 @@ class ModMenuController extends BaseController
         try {
             return $this->guardedCatalog();
         } catch (ModMenuException $e) {
-            $this->flash->failure($e->getMessage());
+            $this->flashFailure($e->getMessage());
             $toDirectory ? $this->backToDirectory() : $this->backToInstalled();
             return null;
         }
@@ -1023,7 +1082,7 @@ class ModMenuController extends BaseController
         if ($listed === $name) {
             return false;
         }
-        $this->flash->failure(t(PluginManager::LISTED_AS, $listed, $name));
+        $this->flashFailure(t(PluginManager::LISTED_AS, $listed, $name));
         $this->backToDirectory();
         return true;
     }
@@ -1067,13 +1126,13 @@ class ModMenuController extends BaseController
         }
 
         if ($check['blocked']) {
-            $this->flash->failure($prefix . t('"%s" has requirements that cannot be installed automatically. Install them manually first.', $name) . self::unresolvableNote($check['plan']));
+            $this->flashFailure($prefix . t('"%s" has requirements that cannot be installed automatically. Install them manually first.', $name) . self::unresolvableNote($check['plan']));
             $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
             return;
         }
 
         if ($notice !== '') {
-            $this->flash->success($notice);
+            $this->flashSuccess($notice);
         }
         $this->response->html($this->helper->layout->config('ModMenu:plugin/resolve', [
             'title'  => t('ModMenu'),
@@ -1178,9 +1237,9 @@ class ModMenuController extends BaseController
                 $warnFor = $result;
             }
             $warning = $warnFor !== '' ? $manager->conflictWarning($warnFor) : '';
-            $this->flash->success($warning === '' ? $successMessage : $successMessage . ' ' . $warning);
+            $this->flashSuccess($warning === '' ? $successMessage : $successMessage . ' ' . $warning);
         } catch (ModMenuException $e) {
-            $this->flash->failure($e->getMessage());
+            $this->flashFailure($e->getMessage());
         }
     }
 }
