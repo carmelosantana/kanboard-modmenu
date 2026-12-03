@@ -2081,6 +2081,33 @@ class PluginManagerTest extends Base
     #[\PHPUnit\Framework\Attributes\DataProvider('unsafeRecoveryDirectories')]
     public function testUnsafeRecoveryDirectoryLeavesTheJournalAndPluginsUntouched(string $role, string $type): void
     {
+        $this->assertUnsafeRecoveryDirectoryIsRefused($role, $type);
+    }
+
+    public function testOwnershipForeignDisabledFolderIsRefused(): void
+    {
+        $this->assertUnsafeRecoveryDirectoryIsRefused('disabled', 'foreign owner');
+    }
+
+    public function testOwnershipForeignStateFolderIsRefused(): void
+    {
+        $this->assertUnsafeRecoveryDirectoryIsRefused('state', 'foreign owner');
+    }
+
+    public function testOwnershipForeignJournalFolderIsRefused(): void
+    {
+        $this->assertUnsafeRecoveryDirectoryIsRefused('journal', 'foreign owner');
+    }
+
+    private function changeToForeignOwner(string $path): void
+    {
+        if (! function_exists('posix_geteuid') || posix_geteuid() !== 0 || ! @chown($path, 65534)) {
+            $this->markTestSkipped('Changing ownership requires root with chown permission.');
+        }
+    }
+
+    private function assertUnsafeRecoveryDirectoryIsRefused(string $role, string $type): void
+    {
         $dir = $this->journalInterruptedMove();
         $path = match ($role) {
             'state' => dirname($dir),
@@ -2089,9 +2116,7 @@ class PluginManagerTest extends Base
         };
         $original = $path;
         if ($type === 'foreign owner') {
-            if (! function_exists('posix_geteuid') || posix_geteuid() !== 0 || ! @chown($path, 65534)) {
-                $this->markTestSkipped('Changing directory ownership requires root with chown permission.');
-            }
+            $this->changeToForeignOwner($path);
         } else {
             $original = $path . '-original';
             rename($path, $original);
@@ -2125,7 +2150,7 @@ class PluginManagerTest extends Base
     public static function unsafeRecoveryDirectories(): iterable
     {
         foreach (['disabled', 'state', 'journal'] as $role) {
-            foreach (['symlink', 'file', 'foreign owner'] as $type) {
+            foreach (['symlink', 'file'] as $type) {
                 yield "$role $type" => [$role, $type];
             }
         }
@@ -3443,10 +3468,6 @@ class PluginManagerTest extends Base
     #[\PHPUnit\Framework\Attributes\DataProvider('unsafePluginLockFiles')]
     public function testUnsafeLockFileIsRefused(string $type): void
     {
-        $this->seedPlugin($this->active, 'Alpha', '1.0.0');
-        $plugin = $this->active . '/Alpha';
-        $before = $this->manager->installedMap();
-        $contents = file_get_contents($plugin . '/Plugin.php');
         $path = $this->pluginLockPath('Alpha');
         mkdir(dirname($path), 0700, true);
         if ($type === 'symlink') {
@@ -3460,6 +3481,29 @@ class PluginManagerTest extends Base
             touch($path);
             chmod($path, 0644);
         }
+        $this->assertUnsafePluginLockIsRefused();
+    }
+
+    public function testOwnershipForeignLockFolderIsRefused(): void
+    {
+        fclose($this->openInstallLock('Alpha'));
+        $this->changeToForeignOwner(dirname($this->pluginLockPath('Alpha')));
+        $this->assertUnsafePluginLockIsRefused();
+    }
+
+    public function testOwnershipForeignLockFileIsRefused(): void
+    {
+        fclose($this->openInstallLock('Alpha'));
+        $this->changeToForeignOwner($this->pluginLockPath('Alpha'));
+        $this->assertUnsafePluginLockIsRefused();
+    }
+
+    private function assertUnsafePluginLockIsRefused(): void
+    {
+        $this->seedPlugin($this->active, 'Alpha', '1.0.0');
+        $plugin = $this->active . '/Alpha';
+        $before = $this->manager->installedMap();
+        $contents = file_get_contents($plugin . '/Plugin.php');
 
         try {
             $this->manager->disable('Alpha');

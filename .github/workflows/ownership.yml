@@ -1,0 +1,68 @@
+name: ownership
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ownership:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out plugin
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: self
+          persist-credentials: false
+
+      - name: Check out harness
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: carmelosantana/kanboard-plugin-ci
+          ref: 53ad747892fe337ac3a60fabf2e3cf92d6c60c7b
+          path: harness
+          persist-credentials: false
+
+      - name: Check out Kanboard
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: kanboard/kanboard
+          ref: v1.2.47
+          path: kanboard
+          persist-credentials: false
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.4'
+          extensions: pdo_sqlite, gd, mbstring, zip, intl, posix
+          coverage: none
+          tools: composer
+
+      - name: Install Kanboard dev dependencies
+        run: composer install -d kanboard --no-interaction --no-progress --prefer-dist
+
+      - name: Lay out plugins
+        run: |
+          NAME=$(sed -nE 's/^namespace Kanboard\\Plugin\\([A-Za-z0-9_]+);.*/\1/p' self/Plugin.php | head -1)
+          if [ -z "$NAME" ]; then echo "::error::no 'namespace Kanboard\\Plugin\\X;' in Plugin.php"; exit 1; fi
+          mkdir plugins
+          mv self "plugins/$NAME"
+          php harness/testing/ci-requires.php "plugins/$NAME/plugin.json" > requires.txt
+          while read -r dep repo tag; do
+            echo "dependency: $dep $tag"
+            git clone --quiet --depth 1 --branch "$tag" -- "$repo" "plugins/$dep"
+          done < requires.txt
+
+      - name: Run ownership tests as root
+        run: |
+          set -o pipefail
+          sudo -E env "PATH=$PATH" PLUGINS_ROOT=plugins KB_SRC="$PWD/kanboard" harness/testing/run-plugin-tests.sh ModMenu --filter Ownership 2>&1 | tee ownership.log
+          if grep -Eq 'Skipped|No tests executed' ownership.log; then
+            echo "::error::Ownership tests must run without skips."
+            exit 1
+          fi

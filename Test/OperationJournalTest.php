@@ -545,6 +545,16 @@ class OperationJournalTest extends TestCase
     #[DataProvider('unsafeKeys')]
     public function testUnsafeKeysAreRefusedForWritingAndLoading(string $case): void
     {
+        $this->assertUnsafeKeyIsRefused($case);
+    }
+
+    public function testOwnershipForeignKeyIsRefused(): void
+    {
+        $this->assertUnsafeKeyIsRefused('wrong owner');
+    }
+
+    private function assertUnsafeKeyIsRefused(string $case): void
+    {
         // Mutation: omit key file type, mode, size, ownership, guard or hex validation.
         $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         $journal->record(self::REMOVE);
@@ -591,7 +601,7 @@ class OperationJournalTest extends TestCase
 
     public static function unsafeKeys(): iterable
     {
-        foreach (['symlink', 'wrong mode', 'wrong size', 'unguarded key', 'wrong guard', 'non-hex key', 'uppercase hex', 'wrong owner'] as $case) {
+        foreach (['symlink', 'wrong mode', 'wrong size', 'unguarded key', 'wrong guard', 'non-hex key', 'uppercase hex'] as $case) {
             yield $case => [$case];
         }
     }
