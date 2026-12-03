@@ -496,7 +496,7 @@ class PluginManager extends Base
                 'rolled_back' => t('An interrupted ModMenu change was rolled back: %s.', $names),
             };
         }
-        return array_merge($messages, array_values($recovery['folders']));
+        return array_merge($messages, array_values($recovery['folders']), $recovery['cleanup_failed']);
     }
 
     private static function recordRecoveryOutcome(array &$recovery, string $id, string $outcome, array $plugins, string $detail = ''): void
@@ -595,7 +595,7 @@ class PluginManager extends Base
                         $this->finalizeMigration($journal);
                     } else {
                         foreach (array_reverse($steps) as $step) {
-                            $this->undoStep($step);
+                            $this->undoStep($step, $recovery['cleanup_failed']);
                         }
                     }
                     $this->closeJournal($journal);
@@ -630,15 +630,12 @@ class PluginManager extends Base
     private function recoveryFolderState(array $plugins): array
     {
         $active = $this->activeDir();
-        $disabled = $this->disabledDir();
-        $swap = new PluginSwap($active);
         $folders = [];
         foreach ($plugins as $name) {
-            foreach ([$active . '/' . $name, $disabled . '/' . $name, $swap->previousDir($name)] as $path) {
-                clearstatcache(true, $path);
-                $stat = @lstat($path);
-                $folders[] = $stat === false ? null : [$stat['dev'], $stat['ino']];
-            }
+            $path = $active . '/' . $name;
+            clearstatcache(true, $path);
+            $stat = @lstat($path);
+            $folders[] = $stat === false ? null : [$stat['dev'], $stat['ino']];
         }
         return $folders;
     }
@@ -776,7 +773,7 @@ class PluginManager extends Base
     {
     }
 
-    private function undoStep(array $step): void
+    private function undoStep(array $step, ?array &$cleanupFailed = null): void
     {
         $dirs = ['active' => $this->activeDir(), 'disabled' => $this->disabledDir()];
         clearstatcache(true);
@@ -801,24 +798,24 @@ class PluginManager extends Base
                     $this->move($name, $dirs['active'], $dir);
                 }
                 if (file_exists($path) || is_link($path)) {
-                    $this->removePluginCopy($name, $path);
+                    $this->removePluginCopy($name, $path, $cleanupFailed);
                 }
                 return;
             case 'restore_previous':
-                $this->rollbackMigrationUpdate($step['name'], $step['parked']);
+                $this->rollbackMigrationUpdate($step['name'], $step['parked'], $cleanupFailed);
                 return;
             case 'repair_swap':
                 $this->repairDependencySwap($step['name']);
                 return;
             case 'move':
-                $this->undoMove($step, $dirs[$step['from']], $dirs[$step['to']]);
+                $this->undoMove($step, $dirs[$step['from']], $dirs[$step['to']], $cleanupFailed);
                 return;
             case 'finalize':
                 return;
         }
     }
 
-    private function undoMove(array $step, string $from, string $to): void
+    private function undoMove(array $step, string $from, string $to, ?array &$cleanupFailed): void
     {
         $name = $step['name'];
         $source = $from . '/' . $name;
@@ -866,7 +863,7 @@ class PluginManager extends Base
         // Once published, the named copy is authoritative. The aside may be partially deleted.
         foreach ($asides as $parked) {
             if (@lstat($parked) !== false) {
-                $this->removePluginCopy($name, $parked);
+                $this->removePluginCopy($name, $parked, $cleanupFailed);
             }
         }
     }
@@ -952,9 +949,12 @@ class PluginManager extends Base
         return false;
     }
 
-    private function removePluginCopy(string $name, string $path): void
+    private function removePluginCopy(string $name, string $path, ?array &$cleanupFailed = null): void
     {
         if (! $this->removeTree($path) && ! $this->quarantinePluginCopy($path)) {
+            if ($cleanupFailed !== null) {
+                $cleanupFailed[] = t("ModMenu couldn't fully remove a leftover copy of %s. It is hidden and safe to delete: %s", $name, $path);
+            }
             throw new ModMenuException(t('Could not remove "%s". Its folder may be a bind mount or read-only.', $name));
         }
     }
@@ -1300,7 +1300,7 @@ class PluginManager extends Base
         }
     }
 
-    private function rollbackMigrationUpdate(string $name, string $suffix): void
+    private function rollbackMigrationUpdate(string $name, string $suffix, ?array &$cleanupFailed): void
     {
         $previous = (new PluginSwap($this->activeDir()))->previousDir($name);
         $target = $this->activeDir() . '/' . $name;
@@ -1322,7 +1322,7 @@ class PluginManager extends Base
             throw new ModMenuException(t('Could not restore the previous version of %s.', $name));
         }
         if (file_exists($parked) || is_link($parked)) {
-            $this->removePluginCopy($name, $parked);
+            $this->removePluginCopy($name, $parked, $cleanupFailed);
         }
     }
 

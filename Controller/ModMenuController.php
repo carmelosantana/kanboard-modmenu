@@ -61,14 +61,20 @@ class ModMenuController extends BaseController
 
     /**
      * This request booted with the plugin set recovery just changed (a moved theme leaves its
-     * layout missing), so send the browser back once; the next request renders the page and the flash.
+     * layout missing), so reload with the current plugin set, up to three redirects.
      */
     private function redirectAfterRecovery(string $action): bool
     {
-        if (! $this->recoveryChanged || $this->request->getStringParam('recovered') === '1') {
+        if (! $this->recoveryChanged) {
             return false;
         }
-        $this->response->redirect($this->helper->url->to('ModMenuController', $action, ['plugin' => 'ModMenu', 'recovered' => 1]));
+        $hops = max(0, (int) $this->request->getStringParam('recovered'));
+        if ($hops >= 3) {
+            $this->recoveryNotice = trim($this->recoveryNotice . ' ' . t('ModMenu changed plugins again while repairing. Reload this page.'));
+            $this->flashResult('', false);
+            return false;
+        }
+        $this->response->redirect($this->helper->url->to('ModMenuController', $action, ['plugin' => 'ModMenu', 'recovered' => $hops + 1]));
         return true;
     }
 

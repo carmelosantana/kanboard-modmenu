@@ -988,7 +988,12 @@ class PluginManagerTest extends Base
         OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile())->record($step);
 
         $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha.'], $this->manager->recoverInterrupted($recovery));
-        $this->assertSame($done && in_array($op, ['move', 'remove_copy', 'restore_previous'], true), $recovery['changed'] ?? null);
+        $changesActive = match ($op) {
+            'move', 'restore_previous' => $done,
+            'remove_copy' => $done && $copyRole === 'active',
+            default => false,
+        };
+        $this->assertSame($changesActive, $recovery['changed']);
         $this->assertSame([], OperationJournal::pending($dir));
         $this->assertDirectoryDoesNotExist($this->disabled . '/Alpha');
         if ($op === 'move' || $op === 'restore_previous' || $op === 'finalize') {
@@ -1648,7 +1653,8 @@ class PluginManagerTest extends Base
 
         $detail = 'Could not remove "Beta". Its folder may be a bind mount or read-only.';
         $message = "ModMenu couldn't finish rolling back an interrupted change to Alpha, Beta (journal $id): $detail Fix that, then open ModMenu's Installed page to retry.";
-        $this->assertSame([htmlspecialchars($message)], $manager->recoverInterrupted($recovery));
+        $cleanup = t("ModMenu couldn't fully remove a leftover copy of %s. It is hidden and safe to delete: %s", 'Beta', $this->disabled . '/Beta');
+        $this->assertSame([htmlspecialchars($message), $cleanup], $manager->recoverInterrupted($recovery));
         $this->assertSame('blocked', $recovery['status']);
         $this->assertSame(['outcome' => 'rollback_blocked', 'plugins' => ['Alpha', 'Beta'], 'detail' => htmlspecialchars($detail)], $recovery['journals'][$id]);
         $this->assertSame($moveFirst, $recovery['changed']);
@@ -1659,6 +1665,61 @@ class PluginManagerTest extends Base
         $this->assertDirectoryExists($this->active . '/Alpha');
         $this->assertDirectoryDoesNotExist($this->disabled . '/Beta');
         $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    /** @dataProvider activeFolderChangeCases */
+    #[\PHPUnit\Framework\Attributes\DataProvider('activeFolderChangeCases')]
+    public function testChangedTracksActiveFoldersOnly(?string $from, ?string $to): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $journal = OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile());
+        if ($from === null) {
+            $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
+            $journal->record(['op' => 'remove_copy', 'name' => 'Alpha', 'role' => 'disabled', 'activated' => false]);
+        } else {
+            $this->seedPlugin($this->$from, 'Alpha', '1.0.0');
+            $journal->record(['op' => 'move', 'name' => 'Alpha', 'from' => $from, 'to' => $to, 'aside' => '0123456789abcdef']);
+        }
+
+        $this->manager->recoverInterrupted($recovery);
+
+        $this->assertSame([], OperationJournal::pending($dir));
+        $this->assertSame($to !== null, $recovery['changed']);
+        $this->assertSame($to === 'active', is_dir($this->active . '/Alpha'));
+        $this->assertSame($to === 'disabled', is_dir($this->disabled . '/Alpha'));
+    }
+
+    public static function activeFolderChangeCases(): iterable
+    {
+        yield 'disabled copy removed' => [null, null];
+        yield 'moved into active' => ['disabled', 'active'];
+        yield 'moved out of active' => ['active', 'disabled'];
+    }
+
+    public function testPartialRemoveCopyReportsCleanupFailed(): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $journal = OperationJournal::begin($dir, ['Alpha'], $this->journalKeyFile());
+        $journal->record(['op' => 'remove_copy', 'name' => 'Alpha', 'role' => 'disabled', 'activated' => false]);
+        $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
+        $path = $this->disabled . '/Alpha';
+        $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['removeTree', 'quarantinePluginCopy'])->getMock();
+        $manager->setDirectories($this->active, $this->disabled);
+        $manager->expects($this->once())->method('removeTree')->with($path)->willReturnCallback(static function (string $path): bool {
+            unlink($path . '/Plugin.php');
+            return false;
+        });
+        $manager->expects($this->once())->method('quarantinePluginCopy')->with($path)->willReturn(false);
+
+        $messages = $manager->recoverInterrupted($recovery);
+
+        $notice = t("ModMenu couldn't fully remove a leftover copy of %s. It is hidden and safe to delete: %s", 'Alpha', $path);
+        $this->assertSame([$notice], $recovery['cleanup_failed']);
+        $this->assertContains($notice, $messages);
+        $this->assertFalse($recovery['changed']);
+        $this->assertFileDoesNotExist($path . '/Plugin.php');
+        $this->assertFileExists($path . '/plugin.json');
     }
 
     public static function failedUndoCases(): iterable
@@ -1944,7 +2005,7 @@ class PluginManagerTest extends Base
 
         $this->assertSame(['An interrupted ModMenu change was finished: Alpha, Beta.'], $this->manager->recoverInterrupted($recovery));
         $this->assertSame('complete', $recovery['status']);
-        $this->assertTrue($recovery['changed']);
+        $this->assertFalse($recovery['changed']);
         $this->assertDirectoryDoesNotExist($this->active . '/.modmenu-previous-Alpha');
         $this->assertSame(['Alpha' => '2.0.0', 'Beta' => '3.0.0'], array_map(
             static fn (array $plugin): string => $plugin['version'],

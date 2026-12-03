@@ -764,10 +764,10 @@ class ControllerFlowTest extends Base
         $this->assertSame([], $this->bodies);
         $this->assertCount(1, $this->redirects);
         $this->assertStringContainsString('action=show', $this->redirects[0]);
-        $this->assertStringContainsString('recovered=1', $this->redirects[0]);
+        $this->assertMatchesRegularExpression('/[?&]recovered=1(?:&|$)/', $this->redirects[0]);
     }
 
-    public function testShowAfterARecoveryRedirectRendersEvenIfAnotherJournalRecovers(): void
+    public function testSecondRecoveryOnRedirectedRequestRedirectsAgain(): void
     {
         $manager = $this->interruptedChangeFixture();
         $damaged = $this->recoveryJournalDir() . '/0123456789abcdef';
@@ -777,11 +777,27 @@ class ControllerFlowTest extends Base
 
         $this->controller($manager)->show();
 
-        $this->assertSame([], $this->redirects);
-        $this->assertCount(1, $this->bodies);
+        $this->assertCount(1, $this->redirects);
+        $this->assertSame([], $this->bodies);
+        $this->assertMatchesRegularExpression('/[?&]recovered=2(?:&|$)/', $this->redirects[0]);
         $this->assertSame('active', $manager->installedMap()['ShadcnTheme']['status']);
         $this->assertStringContainsString('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes['failure']);
         $this->assertFileExists($damaged . '.invalid.php');
+    }
+
+    public function testRecoveryRedirectStopsAtThreeHops(): void
+    {
+        $manager = $this->interruptedChangeFixture();
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET'], ['recovered' => '3']);
+        $this->container['flash'] = new FlashMessage($this->container);
+
+        $this->controller($manager)->show();
+
+        $this->assertSame([], $this->redirects);
+        $this->assertCount(1, $this->bodies);
+        $this->assertSame('active', $manager->installedMap()['ShadcnTheme']['status']);
+        $this->assertStringContainsString('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->bodies[0]);
+        $this->assertStringContainsString('ModMenu changed plugins again while repairing. Reload this page.', $this->bodies[0]);
     }
 
     /** @dataProvider mixedRecoveryCases */
@@ -829,7 +845,7 @@ class ControllerFlowTest extends Base
         $this->assertSame([], $this->bodies);
         $this->assertCount(1, $this->redirects);
         $this->assertStringContainsString('action=' . $action, $this->redirects[0]);
-        $this->assertStringContainsString('recovered=1', $this->redirects[0]);
+        $this->assertMatchesRegularExpression('/[?&]recovered=1(?:&|$)/', $this->redirects[0]);
     }
 
     public static function mixedRecoveryCases(): iterable
@@ -953,7 +969,7 @@ class ControllerFlowTest extends Base
         $this->assertSame([], $this->bodies);
         $this->assertCount(1, $this->redirects);
         $this->assertStringContainsString('action=directory', $this->redirects[0]);
-        $this->assertStringContainsString('recovered=1', $this->redirects[0]);
+        $this->assertMatchesRegularExpression('/[?&]recovered=1(?:&|$)/', $this->redirects[0]);
     }
 
     public function testPostActionRecoversFirst(): void
