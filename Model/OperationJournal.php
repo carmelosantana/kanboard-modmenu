@@ -22,6 +22,7 @@ final class OperationJournal
     private const KEY_BYTES = 32;
     private const NONCE_BYTES = 16;
     private const GUARD = "<?php exit; ?>\n";
+    private const TOMBSTONE = self::GUARD.'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
     private const KEY_TEMP_SUFFIX = '.tmp.php';
     private const MARKER_PREFIX = '.modmenu-journal-open-';
 
@@ -74,7 +75,8 @@ final class OperationJournal
         try {
             $journal->write([]);
         } catch (\Throwable $e) {
-            self::unlinkMarker($marker);
+            @unlink($marker);
+            self::syncDirectory($pluginsDir);
             throw $e;
         }
 
@@ -107,20 +109,24 @@ final class OperationJournal
 
     public function close(): void
     {
-        // Retire the marker durably before removing the journal so old snapshots stay retired.
-        if (SecureFile::inspect($this->dir, true, self::damaged(...)) === null
-            || ! self::unlinkMarker(self::markerPath($this->pluginsDir, $this->id))
-            || ! @unlink($this->path())) {
-            throw new ModMenuException(t('ModMenu could not close its operation journal.'));
+        $failed = static fn () => new ModMenuException(t('ModMenu could not close its operation journal.'));
+        if (SecureFile::inspect($this->dir, true, self::damaged(...)) === null) {
+            throw $failed();
+        }
+        self::retireMarker(self::markerPath($this->pluginsDir, $this->id), $failed);
+        if (! @unlink($this->path())) {
+            throw $failed();
         }
         self::syncDirectory($this->dir);
     }
 
     public static function quarantine(string $dir, string $id, string $keyFile): bool
     {
-        if (! self::isId($id)
-            || ! self::unlinkMarker(self::markerPath(dirname($keyFile), $id))
-            || ! @rename($dir.'/'.$id.'.json', $dir.'/'.$id.'.invalid')) {
+        if (! self::isId($id)) {
+            return false;
+        }
+        self::retireMarker(self::markerPath(dirname($keyFile), $id), self::writeFailed(...));
+        if (! @rename($dir.'/'.$id.'.json', $dir.'/'.$id.'.invalid')) {
             return false;
         }
         self::syncDirectory($dir);
@@ -145,7 +151,11 @@ final class OperationJournal
             $journal = $dir.'/'.$matches[1].'.json';
             clearstatcache(true, $journal);
             if (@lstat($journal) === false) {
-                self::unlinkMarker($marker);
+                try {
+                    self::retireMarker($marker, self::writeFailed(...));
+                } catch (ModMenuException) {
+                    // Retry orphan cleanup on the next scan.
+                }
             }
         }
     }
@@ -155,14 +165,44 @@ final class OperationJournal
         return $pluginsDir.'/'.self::MARKER_PREFIX.$id.'.php';
     }
 
-    private static function unlinkMarker(string $path): bool
+    /** @param callable(): ModMenuException $failed */
+    private static function retireMarker(string $path, callable $failed): void
     {
-        clearstatcache(true, $path);
-        if (@lstat($path) !== false && ! @unlink($path)) {
-            return false;
+        $stat = SecureFile::inspect($path, false, $failed);
+        if ($stat === null) {
+            return;
+        }
+        if (($stat['mode'] & 07777) !== 0600 || ! function_exists('fsync')
+            || ($handle = @fopen($path, 'r+b')) === false) {
+            throw $failed();
+        }
+
+        try {
+            $length = strlen(self::TOMBSTONE);
+            if (! SecureFile::sameFile($handle, $stat)
+                || ($original = @stream_get_contents($handle, $length + 1)) === false
+                || strlen($original) > $length || ! @rewind($handle)) {
+                throw $failed();
+            }
+
+            // The marker must stay retired even if a crash restores its directory entry.
+            if (@fwrite($handle, self::TOMBSTONE) !== $length || ! @fflush($handle) || ! @fsync($handle)) {
+                // Restore the live marker so recovery can retry after a failed write or sync.
+                if (@rewind($handle) && @fwrite($handle, $original) === strlen($original)
+                    && @ftruncate($handle, strlen($original)) && @fflush($handle)) {
+                    @fsync($handle);
+                }
+                throw $failed();
+            }
+
+            $current = SecureFile::inspect($path, false, $failed);
+            if ($current === null || ! SecureFile::sameFile($handle, $current) || ! @unlink($path)) {
+                throw $failed();
+            }
+        } finally {
+            fclose($handle);
         }
         self::syncDirectory(dirname($path));
-        return true;
     }
 
     /** @return list<string> */

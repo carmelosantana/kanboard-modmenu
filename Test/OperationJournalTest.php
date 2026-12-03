@@ -25,17 +25,30 @@ function usleep(int $microseconds): void
 
 function fsync($handle): bool
 {
+    $path = stream_get_meta_data($handle)['uri'];
+    if ($path === OperationJournalTest::$failSyncFor) {
+        return false;
+    }
     $synced = \fsync($handle);
     if (OperationJournalTest::$afterSync !== null) {
-        (OperationJournalTest::$afterSync)(stream_get_meta_data($handle)['uri']);
+        (OperationJournalTest::$afterSync)($path);
     }
     return $synced;
+}
+
+function fopen(string $path, string $mode, ...$args)
+{
+    if (OperationJournalTest::$beforeOpen !== null) {
+        (OperationJournalTest::$beforeOpen)($path, $mode);
+    }
+    return \fopen($path, $mode, ...$args);
 }
 
 class OperationJournalTest extends TestCase
 {
     private const FIXTURE_KEY = '0123456789abcdef0123456789abcdef';
     private const KEY_GUARD = "<?php exit; ?>\n";
+    private const TOMBSTONE = self::KEY_GUARD.'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
     private const ID = '0123456789abcdef';
     private const NONCE = '0123456789abcdef0123456789abcdef';
     private const LOCKS = ['Legacy', 'Successor'];
@@ -49,6 +62,8 @@ class OperationJournalTest extends TestCase
     public static bool $failLink = false;
     public static ?\Closure $onKeyRetry = null;
     public static ?\Closure $afterSync = null;
+    public static ?string $failSyncFor = null;
+    public static ?\Closure $beforeOpen = null;
 
     protected function setUp(): void
     {
@@ -63,6 +78,8 @@ class OperationJournalTest extends TestCase
         self::$failLink = false;
         self::$onKeyRetry = null;
         self::$afterSync = null;
+        self::$failSyncFor = null;
+        self::$beforeOpen = null;
         if (is_dir($this->dir)) {
             foreach (new FilesystemIterator($this->dir) as $entry) {
                 unlink($entry->getPathname());
@@ -328,9 +345,9 @@ class OperationJournalTest extends TestCase
 
     /** @dataProvider journalRetirementInterruptions */
     #[DataProvider('journalRetirementInterruptions')]
-    public function testJournalRetirementCannotReplayAfterInterruption(bool $quarantine, bool $afterJournalRemoval): void
+    public function testJournalRetirementCannotReplayAfterInterruption(bool $quarantine, string $stage): void
     {
-        // Mutation: remove or rename the journal before syncing removal of its open marker.
+        // Mutations: skip syncing the tombstone or unlink the marker before syncing it.
         $disabled = $this->root.'/disabled';
         mkdir($disabled, 0700);
         mkdir($disabled.'/Legacy', 0700);
@@ -340,8 +357,13 @@ class OperationJournalTest extends TestCase
             [$id] = OperationJournal::pending($this->dir);
             $path = $this->dir.'/'.$id.'.json';
             $snapshot = file_get_contents($path);
-            $interrupted = new \RuntimeException('Simulated interruption after directory sync');
-            $stopAfterSyncing = $afterJournalRemoval ? $this->dir : $this->root;
+            $marker = $this->markerFile($id);
+            $interrupted = new \RuntimeException('Simulated interruption after sync');
+            $stopAfterSyncing = match ($stage) {
+                'tombstone' => $marker,
+                'marker removed' => $this->root,
+                'journal removed' => $this->dir,
+            };
             self::$afterSync = static function (string $syncedPath) use ($stopAfterSyncing, $interrupted): void {
                 if ($syncedPath === $stopAfterSyncing) {
                     throw $interrupted;
@@ -353,26 +375,29 @@ class OperationJournalTest extends TestCase
                 } else {
                     $journal->close();
                 }
-                $this->fail('Expected the journal change to stop at the directory sync.');
+                $this->fail('Expected the journal change to stop at the selected sync.');
             } catch (\RuntimeException $e) {
                 $this->assertSame($interrupted, $e);
             } finally {
                 self::$afterSync = null;
             }
 
-            $this->assertFileDoesNotExist($this->markerFile($id));
-            $this->assertSame($afterJournalRemoval ? [] : [$id], OperationJournal::pending($this->dir));
+            if ($stage === 'tombstone') {
+                $this->assertSame(self::TOMBSTONE, file_get_contents($marker));
+            } else {
+                $this->assertFileDoesNotExist($marker);
+            }
+            $this->assertSame($stage === 'journal removed' ? [] : [$id], OperationJournal::pending($this->dir));
             $invalid = $this->dir.'/'.$id.'.invalid';
             $this->assertFileDoesNotExist($invalid);
-            if ($afterJournalRemoval || $quarantine) {
-                file_put_contents($path, $snapshot);
-                chmod($path, 0600);
-            }
+            file_put_contents($path, $snapshot);
+            chmod($path, 0600);
             $container = new Container(['modMenuPrivateStateDir' => $this->root]);
             $manager = (new PluginManager($container))->setDirectories($this->root, $disabled);
             $this->assertSame(['A damaged ModMenu journal was set aside: '.$id], $manager->recoverInterrupted());
             $this->assertSame($snapshot, file_get_contents($invalid));
             $this->assertFileDoesNotExist($path);
+            $this->assertFileDoesNotExist($marker);
             $this->assertDirectoryExists($disabled.'/Legacy');
             $this->assertDirectoryDoesNotExist($this->root.'/Legacy');
         } finally {
@@ -384,9 +409,77 @@ class OperationJournalTest extends TestCase
 
     public static function journalRetirementInterruptions(): iterable
     {
-        yield 'close after marker removal' => [false, false];
-        yield 'close after journal removal' => [false, true];
-        yield 'quarantine after marker removal' => [true, false];
+        yield 'close after tombstone sync' => [false, 'tombstone'];
+        yield 'close after marker removal' => [false, 'marker removed'];
+        yield 'close after journal removal' => [false, 'journal removed'];
+        yield 'quarantine after tombstone sync' => [true, 'tombstone'];
+        yield 'quarantine after marker removal' => [true, 'marker removed'];
+    }
+
+    public function testFailedMarkerSyncLeavesTheJournalRecoverable(): void
+    {
+        // Mutations: ignore fsync failure or leave the tombstone in place on failure.
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        $journal->record(self::REMOVE);
+        [$id] = OperationJournal::pending($this->dir);
+        $marker = $this->markerFile($id);
+        $liveMarker = file_get_contents($marker);
+        self::$failSyncFor = $marker;
+        try {
+            $journal->close();
+            $this->fail('Expected marker sync failure to stop close.');
+        } catch (ModMenuException $e) {
+            $this->assertSame('ModMenu could not close its operation journal.', $e->getMessage());
+        } finally {
+            self::$failSyncFor = null;
+        }
+
+        $this->assertSame($liveMarker, file_get_contents($marker));
+        $this->assertSame([self::REMOVE], OperationJournal::load($this->dir, $id, $this->keyFile)->steps());
+        $journal->close();
+        $this->assertFileDoesNotExist($marker);
+        $this->assertSame([], OperationJournal::pending($this->dir));
+    }
+
+    public function testRetirementRefusesAMarkerSwappedBeforeOpen(): void
+    {
+        // Mutation: trust lstat without comparing it to the opened inode.
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        [$id] = OperationJournal::pending($this->dir);
+        $marker = $this->markerFile($id);
+        $liveMarker = file_get_contents($marker);
+        self::$beforeOpen = static function (string $path, string $mode) use ($marker, $liveMarker): void {
+            if ($path === $marker && $mode === 'r+b') {
+                rename($marker, $marker.'.original');
+                file_put_contents($marker, $liveMarker);
+                chmod($marker, 0600);
+            }
+        };
+        try {
+            $journal->close();
+            $this->fail('Expected the replaced marker to stop close.');
+        } catch (ModMenuException $e) {
+            $this->assertSame('ModMenu could not close its operation journal.', $e->getMessage());
+        } finally {
+            self::$beforeOpen = null;
+        }
+
+        $this->assertSame($liveMarker, file_get_contents($marker.'.original'));
+        $this->assertSame($liveMarker, file_get_contents($marker));
+        $this->assertSame([$id], OperationJournal::pending($this->dir));
+    }
+
+    public function testSweepRemovesAnOrphanedTombstone(): void
+    {
+        // Mutation: limit the orphan sweep to markers with a valid nonce.
+        $marker = $this->markerFile(self::ID);
+        file_put_contents($marker, self::TOMBSTONE);
+        chmod($marker, 0600);
+        touch($marker, time() - 7200);
+
+        OperationJournal::removeStaleMarkers($this->dir, $this->keyFile);
+
+        $this->assertFileDoesNotExist($marker);
     }
 
     /** @dataProvider unsafeMarkers */
@@ -414,6 +507,9 @@ class OperationJournalTest extends TestCase
                 $last = substr($contents, -1) === '0' ? '1' : '0';
                 file_put_contents($marker, substr($contents, 0, -1).$last);
                 break;
+            case 'tombstone':
+                file_put_contents($marker, self::TOMBSTONE);
+                break;
         }
 
         $this->expectException(JournalDamaged::class);
@@ -422,7 +518,7 @@ class OperationJournalTest extends TestCase
 
     public static function unsafeMarkers(): iterable
     {
-        foreach (['missing', 'symlink', 'wrong mode', 'wrong nonce'] as $case) {
+        foreach (['missing', 'symlink', 'wrong mode', 'wrong nonce', 'tombstone'] as $case) {
             yield $case => [$case];
         }
     }
