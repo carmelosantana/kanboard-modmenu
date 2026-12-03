@@ -5,6 +5,31 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## 1.11.0 — 2026-12-03
+
+### Security and reliability
+
+- Keep signed operation journals and plugin and recovery locks in `plugins/.modmenu-state/`. A writer with access only to `DATA_DIR` can no longer delete or rewind a new journal or split a plugin lock. Pending 1.10 journals are imported once (Kanboard #7844).
+- Check for pending journals under the plugin lock before any change. Recovery leaves overlapping journals pending and can still recover healthy journals alongside damaged ones (Kanboard #7847).
+- Report recovery outcomes per journal. Blocked rollback, pending cleanup, damaged journals that cannot be set aside and unsafe recovery paths now identify what needs attention. “Try again in a moment” remains the message for lock contention (Kanboard #7842).
+- If a file or symlink obstructs a restore, keep the source and name the path to move aside (Kanboard #7845).
+- Reload Installed and Browse when the current request's recovery changes the active plugins, up to three redirects. Report leftover copies separately (Kanboard #7843).
+- Retry cleanup of previous copies after committed dependency updates and clean up parking folders recorded during cross-filesystem undo. Use a content fingerprint to verify the published copy before removing its predecessor, so committed cleanup can finish and Migrate works with archives that have no manifest version (Kanboard #7841, #7848).
+- Run the ownership tests as root in a dedicated ModMenu CI job that fails if any ownership case is skipped (Kanboard #7846).
+
+The recovery notices replace these 1.10 strings:
+
+- `Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: %s`
+- `An interrupted ModMenu change finished. ModMenu will retry cleanup on the next visit or change: %s`
+- `ModMenu could not set aside a damaged operation journal: %s`
+
+### Known limits
+
+- The recovery boundary requires Kanboard's database to be outside `DATA_DIR`, such as MySQL, MariaDB or PostgreSQL. With the default SQLite file in `DATA_DIR`, a writer there can grant themselves administrator access and install plugins through ModMenu.
+- R1. Rolling back an interrupted Disable or Migrate can reactivate a copy that sat in the data folder without a new administrator action. Checking those copies before reactivation is tracked in Idea ticket Kanboard #7856.
+
+---
+
 ## 1.10.0 — 2026-12-03
 
 ### Changed
