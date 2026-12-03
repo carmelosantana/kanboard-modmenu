@@ -9,6 +9,7 @@ use Kanboard\Plugin\ModMenu\Model\GithubUrl;
 use Kanboard\Plugin\ModMenu\Model\OperationJournal;
 use Kanboard\Plugin\ModMenu\Model\PluginArchive;
 use Kanboard\Plugin\ModMenu\Model\PluginManager;
+use Kanboard\Plugin\ModMenu\Model\PluginSwap;
 use Kanboard\Plugin\ModMenu\Model\PrivateState;
 use Kanboard\Plugin\ModMenu\Model\SourceRepository;
 use Kanboard\Plugin\ModMenu\Test\Fixtures\OperationJournal as OperationJournalV3;
@@ -696,13 +697,14 @@ class PluginManagerTest extends Base
     }
     // ── staged, verified installs (PluginSwap) ─────────────────────────────
 
-    private function makeZip(string $name, string $version, ?string $pluginPhp = null, array $metadata = []): string
+    private function makeZip(string $name, ?string $version, ?string $pluginPhp = null, array $metadata = []): string
     {
         $zipPath = $this->root . '/' . $name . '-' . $version . '-' . uniqid() . '.zip';
         $zip = new ZipArchive();
         $zip->open($zipPath, ZipArchive::CREATE);
         $zip->addFromString("$name/Plugin.php", $pluginPhp ?? "<?php\nnamespace Kanboard\\Plugin\\$name;\n");
-        $zip->addFromString("$name/plugin.json", json_encode(['name' => $name, 'version' => $version] + $metadata));
+        $manifest = ['name' => $name] + ($version === null ? [] : ['version' => $version]) + $metadata;
+        $zip->addFromString("$name/plugin.json", json_encode($manifest));
         $zip->close();
         return $zipPath;
     }
@@ -833,6 +835,29 @@ class PluginManagerTest extends Base
         $check = $this->manager->migrationCheck('ShadcnTheme', 'Harbor', $catalog);
         $this->assertSame('update', $check['plan'][0]['action']);
         $this->assertTrue($check['blocked']);
+    }
+
+    public function testMigrateInstallsVersionlessDependency(): void
+    {
+        $this->seedPlugin($this->active, 'Legacy', '1.0.0', ['deprecated' => ['superseded_by' => 'Successor']]);
+        $this->seedPlugin($this->disabled, 'Successor', '2.0.0', ['requires' => [['plugin' => 'Bridge']]]);
+        $this->seedPlugin($this->active, 'Foundation', '1.0.0');
+        $foundation = $this->makeZip('Foundation', null);
+        $bridge = $this->makeZip('Bridge', '1.0.0', null, ['requires' => [['plugin' => 'Foundation']]]);
+        $this->stubDownloads(['https://x/foundation.zip' => $foundation, 'https://x/bridge.zip' => $bridge]);
+        // The catalog requests a transitive update while the installed Bridge needs only Foundation's presence.
+        $catalog = [
+            'Bridge' => [
+                'download' => 'https://x/bridge.zip', 'version' => '1.0.0', 'sha256' => hash_file('sha256', $bridge),
+                'requires' => [['plugin' => 'Foundation', 'min_version' => '2.0.0']],
+            ],
+            'Foundation' => ['download' => 'https://x/foundation.zip', 'version' => '2.0.0', 'sha256' => hash_file('sha256', $foundation)],
+        ];
+
+        $this->assertSame('Successor', $this->manager->migrate('Legacy', $catalog, true));
+        $this->assertSame('unknown', $this->manager->installedMap()['Foundation']['version']);
+        $this->assertDirectoryDoesNotExist($this->active . '/.modmenu-previous-Foundation');
+        $this->assertSame([], OperationJournal::pending($this->recoveryJournalDir()));
     }
 
     public function testMigrateInstallsExpectedArchiveBeforeResolvingDependenciesAndSwitching()
@@ -969,7 +994,7 @@ class PluginManagerTest extends Base
             'remove_copy' => ['name' => 'Alpha', 'role' => 'disabled', 'activated' => false],
             'restore_previous' => ['name' => 'Alpha', 'parked' => '0123456789abcdef'],
             'move' => ['name' => 'Alpha', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef'],
-            'finalize' => ['name' => 'Alpha', 'version' => '2.0.0'],
+            'finalize' => ['name' => 'Alpha', 'copy' => str_repeat('a', 64)],
         };
 
         // Include the gap after activation and before remove_copy is updated.
@@ -1284,20 +1309,28 @@ class PluginManagerTest extends Base
         $this->assertSame([], OperationJournal::pending($this->recoveryJournalDir()));
     }
 
-    public function testImportedLegacyFinalizeUsesVersion(): void
+    /** @dataProvider legacyFinalizeVersions */
+    public function testImportedLegacyFinalizeUsesVersion(string $version, string $outcome): void
     {
         $legacyDir = $this->legacyJournalDir();
-        $this->seedPlugin($this->active, 'Alpha', '2.0.0');
+        $this->seedPlugin($this->active, 'Alpha', $version);
         $this->seedPlugin($this->active, '.modmenu-previous-Alpha', '1.0.0');
         $legacy = OperationJournalV3::begin($legacyDir, ['Alpha'], $this->journalKeyFile());
         $legacy->record(['op' => 'finalize', 'name' => 'Alpha', 'version' => '2.0.0']);
         $legacy->record(['op' => 'commit']);
         [$id] = OperationJournalV3::pending($legacyDir);
 
-        $this->assertSame(['An interrupted ModMenu change was finished: Alpha.'], $this->manager->recoverInterrupted());
-        $this->assertDirectoryDoesNotExist($this->active . '/.modmenu-previous-Alpha');
-        $this->assertSame('2.0.0', $this->manager->installedMap()['Alpha']['version']);
-        $this->assertLegacyJournalRetired($legacyDir, $id);
+        $this->manager->recoverInterrupted($recovery);
+        $this->assertSame($outcome, $recovery['journals'][$id]['outcome']);
+        $this->assertSame($outcome === 'cleanup_pending', is_dir($this->active . '/.modmenu-previous-Alpha'));
+        $this->assertSame($version, $this->manager->installedMap()['Alpha']['version']);
+        $this->assertLegacyJournalRetired($legacyDir, $id, $outcome === 'cleanup_pending' ? [$id] : []);
+    }
+
+    public static function legacyFinalizeVersions(): iterable
+    {
+        yield 'same version' => ['2.0.0', 'finished'];
+        yield 'different version' => ['3.0.0', 'cleanup_pending'];
     }
 
     private function legacyJournalDir(): string
@@ -1307,12 +1340,12 @@ class PluginManagerTest extends Base
         return OperationJournalV3::defaultDir($this->container);
     }
 
-    private function assertLegacyJournalRetired(string $legacyDir, string $id): void
+    private function assertLegacyJournalRetired(string $legacyDir, string $id, array $pending = []): void
     {
         $this->assertFileDoesNotExist($this->active . '/.modmenu-journal-open-' . $id . '.php');
         $this->assertFileDoesNotExist($legacyDir . '/' . $id . '.json');
         $this->assertSame([], glob($legacyDir . '/*'));
-        $this->assertSame([], OperationJournal::pending($this->recoveryJournalDir()));
+        $this->assertSame($pending, OperationJournal::pending($this->recoveryJournalDir()));
     }
 
     /** @dataProvider migrationMoveDirections */
@@ -1510,14 +1543,8 @@ class PluginManagerTest extends Base
         } elseif ($outcome === 'cleanup_pending') {
             $this->seedPlugin($this->active, 'Alpha', '2.0.0');
             $this->seedPlugin($this->active, '.modmenu-previous-Alpha', '1.0.0');
-            $journal->record(['op' => 'finalize', 'name' => 'Alpha', 'version' => '2.0.0']);
+            $journal->record(['op' => 'finalize', 'name' => 'Alpha', 'copy' => str_repeat('a', 64)]);
             $journal->record(['op' => 'commit']);
-            $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
-                ->onlyMethods(['removeTree', 'quarantinePluginCopy'])->getMock();
-            $manager->setDirectories($this->active, $this->disabled);
-            $previous = $this->active . '/.modmenu-previous-Alpha';
-            $manager->expects($this->once())->method('removeTree')->with($previous)->willReturn(false);
-            $manager->expects($this->once())->method('quarantinePluginCopy')->with($previous)->willReturn(false);
         } elseif (str_starts_with($outcome, 'damaged')) {
             file_put_contents($dir . '/' . $id . '.php', "<?php exit; ?>\n{");
             if ($outcome === 'damaged_stuck') {
@@ -1550,7 +1577,7 @@ class PluginManagerTest extends Base
         yield 'rollback blocked' => ['rollback_blocked', 'blocked', ['Alpha', 'Beta'],
             "ModMenu couldn't finish rolling back an interrupted change to Alpha, Beta (journal {id}): Could not restore \"Alpha\": plugins/Alpha is in the way. Move it out of the way, then retry. Fix that, then open ModMenu's Installed page to retry."];
         yield 'cleanup pending' => ['cleanup_pending', 'complete', ['Alpha', 'Beta'],
-            "An interrupted ModMenu change to Alpha, Beta finished, but ModMenu couldn't remove an old copy (journal {id}): Could not discard .modmenu-previous-Alpha. Other plugins can still be changed. ModMenu retries the cleanup on each visit."];
+            "An interrupted ModMenu change to Alpha, Beta finished, but ModMenu couldn't remove an old copy (journal {id}): Could not discard .modmenu-previous-Alpha. If the active copy is correct, delete the previous copy and reload. Other plugins can still be changed. ModMenu retries the cleanup on each visit."];
         yield 'damaged' => ['damaged', 'complete', [], 'A damaged ModMenu journal was set aside: {id}'];
         yield 'damaged stuck' => ['damaged_stuck', 'blocked', [],
             "ModMenu couldn't set aside the damaged journal {id}. Move .modmenu-state/journal/{id}.php out of the plugins folder, then reload."];
@@ -1999,8 +2026,9 @@ class PluginManagerTest extends Base
         $this->seedPlugin($this->active, 'Beta', '3.0.0');
         $journal = OperationJournal::begin($dir, ['Alpha', 'Beta'], $this->journalKeyFile());
         $journal->record(['op' => 'restore_previous', 'name' => 'Alpha', 'parked' => '0123456789abcdef']);
-        $journal->record(['op' => 'finalize', 'name' => 'Alpha', 'version' => '2.0.0']);
-        $journal->record(['op' => 'finalize', 'name' => 'Beta', 'version' => '3.0.0']);
+        foreach (['Alpha', 'Beta'] as $name) {
+            $journal->record(['op' => 'finalize', 'name' => $name, 'copy' => PluginSwap::fingerprint($this->active . '/' . $name)]);
+        }
         $journal->record(['op' => 'commit']);
 
         $this->assertSame(['An interrupted ModMenu change was finished: Alpha, Beta.'], $this->manager->recoverInterrupted($recovery));
@@ -2014,7 +2042,33 @@ class PluginManagerTest extends Base
         $this->assertSame([], OperationJournal::pending($dir));
     }
 
-    public function testFinalizeFailureAfterCommitSaysTheMigrationWentThrough(): void
+    public function testFinalizeStepRecordsCopyIdentity(): void
+    {
+        $this->seedPlugin($this->active, 'Legacy', '1.0.0', ['deprecated' => ['superseded_by' => 'Successor']]);
+        $this->seedPlugin($this->disabled, 'Successor', '2.0.0', ['requires' => [['plugin' => 'Foundation', 'min_version' => '2.0.0']]]);
+        $this->seedPlugin($this->active, 'Foundation', '1.0.0');
+        $zip = $this->makeZip('Foundation', '2.0.0');
+        $manager = new MigrationTestPluginManager($this->container);
+        $this->manager = $manager->setDirectories($this->active, $this->disabled);
+        $this->stubDownloads(['https://x/foundation.zip' => $zip]);
+        $dir = $this->recoveryJournalDir();
+        $finalize = [];
+        $publishedCopy = null;
+        $manager->onJournalRecorded = function (array $step) use ($dir, &$finalize, &$publishedCopy): void {
+            if ($step['op'] === 'commit') {
+                $journal = OperationJournal::load($dir, OperationJournal::pending($dir)[0], $this->journalKeyFile());
+                $finalize = array_values(array_filter($journal->steps(), static fn (array $step): bool => $step['op'] === 'finalize'));
+                $publishedCopy = PluginSwap::fingerprint($this->active . '/Foundation');
+            }
+        };
+
+        $this->assertSame('Successor', $manager->migrate('Legacy', [
+            'Foundation' => ['download' => 'https://x/foundation.zip', 'version' => '2.0.0', 'sha256' => hash_file('sha256', $zip)],
+        ], true));
+        $this->assertSame([['op' => 'finalize', 'name' => 'Foundation', 'copy' => $publishedCopy]], $finalize);
+    }
+
+    public function testFinalizeKeepsPreviousWhenIdentityDiffers(): void
     {
         $dir = $this->recoveryJournalDir();
         $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
@@ -2023,15 +2077,12 @@ class PluginManagerTest extends Base
         $url = 'https://x/foundation.zip';
         $zip = $this->makeZip('Foundation', '2.0.0');
         $catalog = ['Foundation' => ['download' => $url, 'version' => '2.0.0', 'sha256' => hash_file('sha256', $zip)]];
-        $metadata = $this->active . '/Foundation/plugin.json';
+        $plugin = $this->active . '/Foundation/Plugin.php';
         $manager = (new MigrationTestPluginManager($this->container))->setDirectories($this->active, $this->disabled);
         $manager->setArchiveDownloader($this->createConfiguredMock(ArchiveDownloader::class, ['download' => $zip]));
-        $savedMetadata = null;
-        $manager->onJournalRecorded = static function (array $step) use ($metadata, &$savedMetadata): void {
+        $manager->onJournalRecorded = static function (array $step) use ($plugin): void {
             if ($step['op'] === 'commit') {
-                // Fail PluginSwap's version check deterministically, even when running as root.
-                $savedMetadata = file_get_contents($metadata);
-                file_put_contents($metadata, '{}');
+                file_put_contents($plugin, "\n// Edited after publication.\n", FILE_APPEND);
             }
         };
 
@@ -2041,11 +2092,18 @@ class PluginManagerTest extends Base
         $this->assertDirectoryExists($this->disabled . '/ShadcnTheme');
         [$id] = OperationJournal::pending($dir);
         $this->assertTrue(OperationJournal::load($dir, $id, $this->journalKeyFile())->isCommitted());
-        $this->assertDirectoryExists($this->active . '/.modmenu-previous-Foundation');
+        $previous = $this->active . '/.modmenu-previous-Foundation';
+        $this->assertDirectoryExists($previous);
 
-        file_put_contents($metadata, $savedMetadata);
-        $manager->recoverInterrupted();
-        $this->assertDirectoryDoesNotExist($this->active . '/.modmenu-previous-Foundation');
+        $manager->recoverInterrupted($recovery);
+        $this->assertSame('cleanup_pending', $recovery['journals'][$id]['outcome']);
+        $this->assertStringContainsString(basename($previous), $recovery['journals'][$id]['detail']);
+        $this->assertDirectoryExists($previous);
+        $this->assertSame([$id], OperationJournal::pending($dir));
+
+        $this->rrmdir($previous);
+        $manager->recoverInterrupted($recovery);
+        $this->assertSame('finished', $recovery['journals'][$id]['outcome']);
         $this->assertSame('2.0.0', $manager->installedMap()['Foundation']['version']);
         $this->assertSame([], OperationJournal::pending($dir));
     }
@@ -2825,6 +2883,75 @@ class PluginManagerTest extends Base
             array_column($manager->listInstalled(), 'status', 'name')
         );
         $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    /** @dataProvider activationCleanupPaths */
+    public function testCommittedActivationRetiresPreviousCopy(bool $interrupt): void
+    {
+        $previous = $this->active . '/.modmenu-previous-Alpha';
+        $swap = new class($this->active) extends PluginSwap {
+            public int $discardAttempts = 0;
+
+            protected function discard(string $dir): bool
+            {
+                return ++$this->discardAttempts > 1 && parent::discard($dir);
+            }
+        };
+        $manager = new class($this->container) extends MigrationTestPluginManager {
+            public PluginSwap $activeSwap;
+
+            protected function activeSwap(): PluginSwap
+            {
+                return $this->activeSwap;
+            }
+        };
+        $manager->activeSwap = $swap;
+        $this->manager = $manager->setDirectories($this->active, $this->disabled);
+        $this->seedNamespaced('Alpha', '1.0.0');
+        $this->seedPlugin($this->disabled, 'Target', '1.0.0', ['requires' => [['plugin' => 'Alpha', 'min_version' => '2.0.0']]]);
+        $update = $this->makeZip('Alpha', '2.0.0');
+        $url = 'https://x/alpha.zip';
+        $this->stubDownloads([$url => $update]);
+        $manager->setCatalog(['Alpha' => ['download' => $url, 'version' => '2.0.0', 'sha256' => hash_file('sha256', $update)]]);
+        $plan = [['plugin' => 'Alpha', 'action' => 'update', 'download' => $url]];
+        $interruption = new RuntimeException('Worker stopped after the commit.');
+        if ($interrupt) {
+            $manager->onJournalRecorded = static function (array $step) use ($interruption): void {
+                if ($step['op'] === 'commit') {
+                    throw $interruption;
+                }
+            };
+            try {
+                $manager->resolveAndActivate('Target', 'enable', '', $plan);
+                $this->fail('Expected the activation to stop after committing.');
+            } catch (RuntimeException $e) {
+                $this->assertSame($interruption, $e);
+            }
+            $this->assertDirectoryExists($previous);
+            $manager->onJournalRecorded = null;
+            $this->assertSame(['An interrupted ModMenu change was finished: Target, Alpha.'], $manager->recoverInterrupted());
+        } else {
+            $manager->resolveAndActivate('Target', 'enable', '', $plan);
+        }
+
+        $this->assertSame(2, $swap->discardAttempts);
+        $this->assertDirectoryDoesNotExist($previous);
+        $this->assertSame([], OperationJournal::pending($this->recoveryJournalDir()));
+
+        $this->seedPlugin($this->active, 'Legacy', '1.0.0', ['deprecated' => ['superseded_by' => 'Successor']]);
+        $this->seedPlugin($this->disabled, 'Successor', '2.0.0', ['requires' => [['plugin' => 'Alpha', 'min_version' => '3.0.0']]]);
+        $nextUpdate = $this->makeZip('Alpha', '3.0.0');
+        $this->stubDownloads([$url => $nextUpdate]);
+        $this->assertSame('Successor', $manager->migrate('Legacy', [
+            'Alpha' => ['download' => $url, 'version' => '3.0.0', 'sha256' => hash_file('sha256', $nextUpdate)],
+        ], true));
+        $this->assertSame('3.0.0', $manager->installedMap()['Alpha']['version']);
+    }
+
+    public static function activationCleanupPaths(): iterable
+    {
+        yield 'during activation' => [false];
+        yield 'during committed recovery' => [true];
     }
 
     public function testFailedInstallDisablesTheRequirementsItInstalled(): void

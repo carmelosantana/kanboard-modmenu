@@ -81,7 +81,7 @@ class OperationJournal
         if (! self::isId($id) || ! self::validLocks($locks)) {
             throw new JournalDamaged();
         }
-        $steps = self::decodeSteps($steps, importing: true);
+        $steps = self::decodeSteps($steps, legacy: true, importing: true);
         $key = self::readKey($keyFile) ?? throw new JournalDamaged();
         $journal = new self($dir, $id, $key, $locks, $steps, legacy: true);
         $journal->ensureDir();
@@ -121,7 +121,7 @@ class OperationJournal
         if (! self::validLocks($document['locks'])) {
             throw new JournalDamaged();
         }
-        $document['steps'] = self::decodeSteps($document['steps']);
+        $document['steps'] = self::decodeSteps($document['steps'], legacy: true);
         self::authenticatedKey($document, $mac, $keyFile);
         return $document['steps'];
     }
@@ -270,7 +270,7 @@ class OperationJournal
             throw new JournalDamaged();
         }
 
-        $steps = self::decodeSteps($document->steps);
+        $steps = self::decodeSteps($document->steps, $document->legacy);
         $key = self::authenticatedKey(
             self::document($id, $document->locks, $steps, $document->legacy),
             $document->mac,
@@ -280,7 +280,7 @@ class OperationJournal
         return new self($dir, $id, $key, $document->locks, $steps, $document->legacy);
     }
 
-    private static function decodeSteps(mixed $records, bool $importing = false): array
+    private static function decodeSteps(mixed $records, bool $legacy, bool $importing = false): array
     {
         if (! is_array($records) || ! array_is_list($records)) {
             throw new JournalDamaged();
@@ -288,7 +288,7 @@ class OperationJournal
         $steps = [];
         $last = array_key_last($records);
         foreach ($records as $i => $step) {
-            if (! ($importing ? is_array($step) : is_object($step)) || ! self::validStep((array) $step, $i === $last)) {
+            if (! ($importing ? is_array($step) : is_object($step)) || ! self::validStep((array) $step, $i === $last, $legacy)) {
                 throw new JournalDamaged();
             }
             $steps[] = (array) $step;
@@ -307,7 +307,7 @@ class OperationJournal
 
     private function writeStep(int $i, array $step): void
     {
-        if ($this->isCommitted() || ! self::validStep($step, $i === count($this->steps))) {
+        if ($this->isCommitted() || ! self::validStep($step, $i === count($this->steps), $this->legacy)) {
             throw self::writeFailed();
         }
 
@@ -519,7 +519,7 @@ class OperationJournal
         return true;
     }
 
-    private static function validStep(array $step, bool $canCommit): bool
+    private static function validStep(array $step, bool $canCommit, bool $legacy): bool
     {
         $op = $step['op'] ?? null;
         if ($op === 'commit') {
@@ -546,9 +546,11 @@ class OperationJournal
                 && self::isId($step['aside'])
                 && (! array_key_exists('new_copy', $step) || ($step['new_copy'] === true && $step['from'] === 'active' && $step['to'] === 'disabled'))
                 && (! $isSelf || $step['to'] === 'active'),
-            // Migrate still writes versions until its finalize path moves to fingerprints.
-            'finalize' => self::hasKeys($step, ['name', 'op', 'version'])
-                && ! $isSelf && is_string($step['version']) && preg_match('/\A[0-9A-Za-z.+-]{1,32}\z/', $step['version']) === 1,
+            'finalize' => ! $isSelf && ($legacy
+                ? self::hasKeys($step, ['name', 'op', 'version'])
+                    && is_string($step['version']) && preg_match('/\A[0-9A-Za-z.+-]{1,32}\z/', $step['version']) === 1
+                : self::hasKeys($step, ['copy', 'name', 'op'])
+                    && is_string($step['copy']) && preg_match('/\A[0-9a-f]{64}\z/', $step['copy']) === 1),
             default => false,
         };
     }

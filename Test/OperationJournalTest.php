@@ -42,6 +42,7 @@ class OperationJournalTest extends TestCase
     private const ID = '0123456789abcdef';
     private const LOCKS = ['Legacy', 'Successor'];
     private const REMOVE = ['op' => 'remove_copy', 'name' => 'Successor', 'role' => 'disabled', 'activated' => false];
+    private const FINALIZE = ['op' => 'finalize', 'name' => 'Successor'];
     private const COMMIT = ['op' => 'commit'];
 
     private string $root;
@@ -215,7 +216,7 @@ class OperationJournalTest extends TestCase
             ['op' => 'restore_previous', 'name' => 'Successor', 'parked' => 'fedcba9876543210'],
             ['op' => 'move', 'name' => 'Legacy', 'from' => 'disabled', 'to' => 'active', 'aside' => 'fedcba9876543210'],
             ['op' => 'move', 'name' => 'Successor', 'from' => 'active', 'to' => 'disabled', 'aside' => '0123456789abcdef'],
-            ['op' => 'finalize', 'name' => 'Successor', 'version' => '1.2.3-rc.1+meta'],
+            self::FINALIZE + ['copy' => str_repeat('a', 64)],
         ];
         foreach ($steps as $step) {
             $journal->record($step);
@@ -233,6 +234,13 @@ class OperationJournalTest extends TestCase
         $reloaded->close();
         $this->assertFileDoesNotExist($this->dir.'/'.$id.'.php');
         $this->assertSame([], OperationJournal::pending($this->dir));
+    }
+
+    public function testCurrentJournalRejectsVersionBasedFinalize(): void
+    {
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        $this->assertRejected(fn () => $journal->record(self::FINALIZE + ['version' => '1.2.3-rc.1+meta']));
+        $this->assertSame([], $journal->steps());
     }
 
     public function testWriteIsAtomic(): void
@@ -331,7 +339,7 @@ class OperationJournalTest extends TestCase
             'active remove' => ['role' => 'active'] + self::REMOVE,
             'remove ModMenu' => ['name' => 'ModMenu'] + self::REMOVE,
             'restore ModMenu' => ['op' => 'restore_previous', 'name' => 'modMENU', 'parked' => $id],
-            'finalize ModMenu' => ['op' => 'finalize', 'name' => 'modMENU', 'version' => '1.0.0'],
+            'finalize ModMenu' => ['op' => 'finalize', 'name' => 'modMENU', 'copy' => str_repeat('a', 64)],
             'repair swap for ModMenu' => ['op' => 'repair_swap', 'name' => 'modMENU'],
             'repair swap with a path in the name' => ['op' => 'repair_swap', 'name' => '../Successor'],
             'repair swap with an extra field' => ['op' => 'repair_swap', 'name' => 'Successor', 'version' => '1.0.0'],
@@ -353,12 +361,19 @@ class OperationJournalTest extends TestCase
             'null parked id' => ['op' => 'restore_previous', 'name' => 'Successor', 'parked' => null],
             'missing parked id' => ['op' => 'restore_previous', 'name' => 'Successor'],
             'extra commit field' => self::COMMIT + ['name' => 'Successor'],
-            'absolute version' => ['op' => 'finalize', 'name' => 'Successor', 'version' => '/tmp/foreign'],
-            'long version' => ['op' => 'finalize', 'name' => 'Successor', 'version' => str_repeat('1', 33)],
+            'missing copy' => self::FINALIZE,
+            'short copy' => self::FINALIZE + ['copy' => str_repeat('a', 63)],
+            'long copy' => self::FINALIZE + ['copy' => str_repeat('a', 65)],
+            'non-hex copy' => self::FINALIZE + ['copy' => str_repeat('g', 64)],
+            'uppercase copy' => self::FINALIZE + ['copy' => str_repeat('A', 64)],
+            'non-string copy' => self::FINALIZE + ['copy' => 123],
+            'version without legacy flag' => self::FINALIZE + ['version' => '1.2.3-rc.1+meta'],
         ];
         foreach ($badSteps as $name => $step) {
             yield $name => [$id, self::document($id, [$step])];
         }
+        yield 'absolute legacy version' => [$id, self::document($id, [self::FINALIZE + ['version' => '/tmp/foreign']], ['legacy' => true])];
+        yield 'long legacy version' => [$id, self::document($id, [self::FINALIZE + ['version' => str_repeat('1', 33)]], ['legacy' => true])];
     }
 
     public function testInvalidInputDoesNotChangeTheJournal(): void

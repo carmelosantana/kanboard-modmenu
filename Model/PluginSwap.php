@@ -223,6 +223,58 @@ class PluginSwap
         return $this->discard($prev);
     }
 
+    /** Discard the previous copy only when the published tree still matches the journal. */
+    public function finalizeCopy(string $name, string $copy): bool
+    {
+        $previous = $this->previousDir($name);
+        if (! file_exists($previous)) {
+            return false;
+        }
+        try {
+            $published = self::fingerprint($this->targetDir($name));
+        } catch (ModMenuException) {
+            return false;
+        }
+        return $published === $copy && $this->discard($previous);
+    }
+
+    /** Hash the tree's relative paths, entry types and file contents. */
+    public static function fingerprint(string $dir): string
+    {
+        $dir = rtrim($dir, '/');
+        clearstatcache(true);
+        if (is_link($dir) || ! is_dir($dir)) {
+            throw new ModMenuException(t('Could not fingerprint the plugin folder.'));
+        }
+
+        $entries = [];
+        try {
+            $files = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS),
+                \RecursiveIteratorIterator::SELF_FIRST
+            );
+            foreach ($files as $file) {
+                if ($file->isLink()) {
+                    throw new ModMenuException(t('Could not fingerprint a plugin folder containing symbolic links.'));
+                }
+                $path = $file->getPathname();
+                $relative = substr($path, strlen($dir) + 1);
+                if ($file->isDir()) {
+                    $entries[$relative] = "$relative\0directory\0\n";
+                } elseif ($file->isFile() && ($hash = @hash_file('sha256', $path)) !== false) {
+                    $entries[$relative] = "$relative\0file\0$hash\n";
+                } else {
+                    throw new ModMenuException(t('Could not fingerprint the plugin folder.'));
+                }
+            }
+        } catch (\UnexpectedValueException $e) {
+            throw new ModMenuException(t('Could not fingerprint the plugin folder.'), 0, $e);
+        }
+
+        ksort($entries, SORT_STRING);
+        return hash('sha256', implode('', $entries));
+    }
+
     /**
      * Restore previousDir() and park the current copy in .modmenu-failed-<Name>.
      * With $failingVersion, do nothing unless that is the version on disk (a
@@ -265,7 +317,7 @@ class PluginSwap
      * to a unique .modmenu-trash-<16 hex> dir in the plugins dir, which needs
      * write access to the plugins dir only. True when $dir no longer exists.
      */
-    private function discard(string $dir): bool
+    protected function discard(string $dir): bool
     {
         if (self::removeTree($dir)) {
             return true;

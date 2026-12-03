@@ -116,6 +116,36 @@ class PluginSwapTest extends Base
         $this->assertNull(PluginSwap::readVersion($this->plugins . '/Nope'));
     }
 
+    public function testFingerprintIsStableAndContentBound(): void
+    {
+        $original = $this->installed('Alpha', '1.0.0');
+        mkdir("$original/Model");
+        file_put_contents("$original/Model/data.txt", 'abc');
+        $copy = $this->root . '/copied';
+        mkdir("$copy/Model", 0777, true);
+        foreach (['Model/data.txt', 'plugin.json', 'Plugin.php'] as $file) {
+            copy("$original/$file", "$copy/$file");
+            touch("$copy/$file", 1234567890);
+        }
+
+        $fingerprint = PluginSwap::fingerprint($original);
+        $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', $fingerprint);
+        $this->assertSame($fingerprint, PluginSwap::fingerprint($copy));
+
+        file_put_contents("$copy/Model/data.txt", 'abd');
+        $this->assertNotSame($fingerprint, PluginSwap::fingerprint($copy));
+        copy("$original/Model/data.txt", "$copy/Model/data.txt");
+        rename("$copy/Model/data.txt", "$copy/Model/other.txt");
+        $this->assertNotSame($fingerprint, PluginSwap::fingerprint($copy));
+        rename("$copy/Model/other.txt", "$copy/Model/data.txt");
+        mkdir("$copy/Model/Empty");
+        $this->assertNotSame($fingerprint, PluginSwap::fingerprint($copy));
+
+        symlink('data.txt', "$copy/Model/link");
+        $this->expectException(ModMenuException::class);
+        PluginSwap::fingerprint($copy);
+    }
+
     public function testRemoveTree()
     {
         $dir = $this->installed('Alpha', '1.0.0');

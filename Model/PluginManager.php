@@ -384,7 +384,7 @@ class PluginManager extends Base
         // The commit marker is durable. Cleanup failures leave the journal for finalization.
         $this->journalRecorded(['op' => 'commit']);
         try {
-            $this->finalizeMigration($journal);
+            $this->finalizeCommitted($journal);
             $this->closeJournal($journal);
         } catch (\Throwable) {
             $this->migrationCleanupPending = true;
@@ -592,7 +592,7 @@ class PluginManager extends Base
                     }
                     $committed = $journal->isCommitted();
                     if ($committed) {
-                        $this->finalizeMigration($journal);
+                        $this->finalizeCommitted($journal);
                     } else {
                         foreach (array_reverse($steps) as $step) {
                             $this->undoStep($step, $recovery['cleanup_failed']);
@@ -679,9 +679,9 @@ class PluginManager extends Base
         }
     }
 
-    private function finalizeMigration(OperationJournal $journal): void
+    private function finalizeCommitted(OperationJournal $journal): void
     {
-        $swap = new PluginSwap($this->activeDir());
+        $swap = $this->activeSwap();
         foreach ($journal->steps() as $step) {
             if ($step['op'] !== 'finalize') {
                 continue;
@@ -691,10 +691,11 @@ class PluginManager extends Base
             if (! file_exists($previous) && ! is_link($previous)) {
                 continue;
             }
-            if (! file_exists($previous)
-                || PluginSwap::readVersion($this->activeDir() . '/' . $name) !== $step['version']
-                || (! $this->removeTree($previous) && ! $this->quarantinePluginCopy($previous))) {
-                throw new ModMenuException(t('Could not discard %s.', basename($previous)));
+            $discarded = $journal->legacy
+                ? $swap->finalize($name, $step['version'])
+                : $swap->finalizeCopy($name, $step['copy']);
+            if (! $discarded) {
+                throw new ModMenuException(t('Could not discard %s. If the active copy is correct, delete the previous copy and reload.', basename($previous)));
             }
         }
     }
@@ -1201,7 +1202,7 @@ class PluginManager extends Base
                     }
                 }
 
-                $swap = new PluginSwap($destination);
+                $swap = $installDisabled ? new PluginSwap($destination) : $this->activeSwap();
                 $previous = $swap->previousDir($name);
                 $keepPrevious = $journal !== null && ! $keepUpdatedCopy;
                 if ($keepPrevious && (file_exists($previous) || is_link($previous))) {
@@ -1212,7 +1213,7 @@ class PluginManager extends Base
                     $this->stageArchive($archive, $zipPath, $staging);
                     $staged = $staging . '/' . $name;
                     $isSelf = $name === self::SELF;
-                    $version = $swap->verify($staged, $name, $isSelf ? $this->installedVersion(self::SELF) : null);
+                    $swap->verify($staged, $name, $isSelf ? $this->installedVersion(self::SELF) : null);
                     $this->assertInstallDestinations($name, $installDisabled);
                     if (! $installDisabled && $journal !== null && ! is_dir($destination . '/' . $name)) {
                         throw new ModMenuException(t('Plugin "%s" was not found.', $name));
@@ -1228,12 +1229,15 @@ class PluginManager extends Base
                             throw new ModMenuException(t('Could not move the new %s into place.', $name));
                         }
                     } else {
-                        if ($journal !== null && $keepUpdatedCopy) {
-                            $this->recordStep($journal, ['op' => 'repair_swap', 'name' => $name]);
-                        } elseif ($journal !== null) {
-                            $this->recordStep($journal, ['op' => 'restore_previous', 'name' => $name, 'parked' => bin2hex(random_bytes(8))]);
+                        if ($journal !== null) {
+                            $copy = $isSelf ? null : PluginSwap::fingerprint($staged);
+                            if ($keepUpdatedCopy) {
+                                $this->recordStep($journal, ['op' => 'repair_swap', 'name' => $name]);
+                            } else {
+                                $this->recordStep($journal, ['op' => 'restore_previous', 'name' => $name, 'parked' => bin2hex(random_bytes(8))]);
+                            }
                             if (! $isSelf) {
-                                $this->recordStep($journal, ['op' => 'finalize', 'name' => $name, 'version' => $version]);
+                                $this->recordStep($journal, ['op' => 'finalize', 'name' => $name, 'copy' => $copy]);
                             }
                         }
                         $swap->swap($staged, $name, $isSelf || $keepPrevious);
@@ -1249,6 +1253,11 @@ class PluginManager extends Base
         }
 
         return $name;
+    }
+
+    protected function activeSwap(): PluginSwap
+    {
+        return new PluginSwap($this->activeDir());
     }
 
     /** Record $name's binding to $sourceId (no write for a public install). */
@@ -2163,9 +2172,10 @@ class PluginManager extends Base
 
         $this->journalRecorded(['op' => 'commit']);
         try {
+            $this->finalizeCommitted($journal);
             $this->closeJournal($journal);
         } catch (ModMenuException) {
-            // Recovery can close the committed journal on the next visit or change.
+            // Recovery can retry committed cleanup on the next visit or change.
         }
     }
 
