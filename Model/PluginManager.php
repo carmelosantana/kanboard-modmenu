@@ -408,7 +408,6 @@ class PluginManager extends Base
         $lockFailed = static fn () => new ModMenuException(t('ModMenu could not lock its operation journal for recovery.'));
         try {
             if (SecureFile::inspect($dir, true, $damaged) === null) {
-                OperationJournal::removeStaleMarkers($dir, $this->journalKeyFile());
                 return [];
             }
             $pending = OperationJournal::pending($dir);
@@ -473,7 +472,7 @@ class PluginManager extends Base
         $plugins = [];
         foreach ($ids as $id) {
             try {
-                array_push($plugins, ...OperationJournal::load($dir, $id, $this->journalKeyFile())->locks);
+                array_push($plugins, ...OperationJournal::recoveryLocks($dir, $id, $this->journalKeyFile()));
             } catch (JournalDamaged) {
                 // A journal may be invalid or may have closed since the scan.
             }
@@ -495,58 +494,51 @@ class PluginManager extends Base
 
     private function recoverJournal(string $dir, string $id, array &$recovery): ?string
     {
-        $path = $dir . '/' . $id . '.json';
-        $plugins = [];
-        $names = '';
+        try {
+            $plugins = OperationJournal::recoveryLocks($dir, $id, $this->journalKeyFile());
+        } catch (JournalDamaged) {
+            return $this->quarantineDamagedJournal($dir, $id, [], $recovery);
+        }
+
+        $names = implode(', ', $plugins);
         $committed = false;
         try {
-            $snapshot = OperationJournal::load($dir, $id, $this->journalKeyFile());
-            $plugins = $snapshot->locks;
-            $names = implode(', ', $plugins);
-            $committed = $snapshot->isCommitted();
             $keys = array_map(PluginName::key(...), $plugins);
             if (array_intersect($keys, array_keys($this->heldLocks)) !== []) {
                 self::blockRecovery($recovery, 'busy', $plugins);
                 return null;
             }
 
-            return $this->withPluginLocks($snapshot->locks, function () use ($dir, $id, $snapshot, $names, $keys, &$committed): string {
-                // The writer may have published new steps or closed the journal since the scan.
-                $journal = OperationJournal::load($dir, $id, $this->journalKeyFile());
-                if ($journal->locks !== $snapshot->locks) {
-                    throw new JournalDamaged();
-                }
-                foreach ($journal->steps() as $step) {
-                    if (isset($step['name']) && ! in_array(PluginName::key($step['name']), $keys, true)) {
+            return $this->withPluginLocks($plugins, function () use ($dir, $id, $plugins, $names, $keys, &$committed, &$recovery): ?string {
+                try {
+                    // A missing marker can mean the writer is still closing the journal.
+                    $journal = OperationJournal::load($dir, $id, $this->journalKeyFile());
+                    if ($journal->locks !== $plugins) {
                         throw new JournalDamaged();
                     }
-                }
-
-                $committed = $journal->isCommitted();
-                if ($committed) {
-                    $this->finalizeMigration($journal);
-                } else {
-                    foreach (array_reverse($journal->steps()) as $step) {
-                        $this->undoStep($step);
+                    foreach ($journal->steps() as $step) {
+                        if (isset($step['name']) && ! in_array(PluginName::key($step['name']), $keys, true)) {
+                            throw new JournalDamaged();
+                        }
                     }
+
+                    $committed = $journal->isCommitted();
+                    if ($committed) {
+                        $this->finalizeMigration($journal);
+                    } else {
+                        foreach (array_reverse($journal->steps()) as $step) {
+                            $this->undoStep($step);
+                        }
+                    }
+                    $journal->close();
+                } catch (JournalDamaged) {
+                    return $this->quarantineDamagedJournal($dir, $id, $plugins, $recovery);
                 }
-                $journal->close();
 
                 return $committed
                     ? t('An interrupted ModMenu change was finished: %s.', $names)
                     : t('An interrupted ModMenu change was rolled back: %s.', $names);
             });
-        } catch (JournalDamaged) {
-            SecureFile::inspect($dir, true, static fn () => new JournalDamaged());
-            clearstatcache(true, $path);
-            if (@lstat($path) === false) {
-                return null;
-            }
-
-            self::blockRecovery($recovery, 'failed', $plugins);
-            return OperationJournal::quarantine($dir, $id, $this->journalKeyFile())
-                ? t('A damaged ModMenu journal was set aside: %s', $id)
-                : t('ModMenu could not set aside a damaged operation journal: %s', $id);
         } catch (\Throwable $e) {
             if ($e instanceof ModMenuException && $e->getCode() === self::PLUGIN_LOCK_BUSY) {
                 self::blockRecovery($recovery, 'busy', $plugins);
@@ -559,6 +551,21 @@ class PluginManager extends Base
             }
             return e("Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: %s", $names);
         }
+    }
+
+    private function quarantineDamagedJournal(string $dir, string $id, array $plugins, array &$recovery): ?string
+    {
+        $path = $dir . '/' . $id . '.json';
+        SecureFile::inspect($dir, true, static fn () => new JournalDamaged());
+        clearstatcache(true, $path);
+        if (@lstat($path) === false) {
+            return null;
+        }
+
+        self::blockRecovery($recovery, 'failed', $plugins);
+        return OperationJournal::quarantine($dir, $id, $this->journalKeyFile())
+            ? t('A damaged ModMenu journal was set aside: %s', $id)
+            : t('ModMenu could not set aside a damaged operation journal: %s', $id);
     }
 
     private function removeStaleJournalTemps(string $dir): void

@@ -1291,26 +1291,71 @@ class PluginManagerTest extends Base
         }
     }
 
-    public function testClosedJournalReplayIsQuarantinedBeforePluginLocks(): void
+    public function testMarkerlessSignedJournalWaitsForPluginLocks(): void
     {
-        // Mutation: allow recovery from the signed JSON alone.
-        $dir = $this->recoveryJournalDir();
-        $journal = OperationJournal::begin($dir, ['Evil'], $this->journalKeyFile());
-        $journal->record(['op' => 'move', 'name' => 'Evil', 'from' => 'disabled', 'to' => 'active', 'aside' => '0123456789abcdef']);
+        // Mutations: quarantine before locking, or allow recovery from the signed JSON alone.
+        $dir = $this->journalInterruptedMove();
         [$id] = OperationJournal::pending($dir);
         $path = $dir . '/' . $id . '.json';
-        $backup = file_get_contents($path);
-        $journal->close();
-        $this->seedPlugin($this->disabled, 'Evil', '1.0.0');
-        file_put_contents($path, $backup);
-        chmod($path, 0600);
+        $snapshot = file_get_contents($path);
+        $invalid = $dir . '/' . $id . '.invalid';
 
-        $manager = (new LockOrderSpyPluginManager($this->container))->setDirectories($this->active, $this->disabled);
-        $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $manager->recoverInterrupted());
-        $this->assertSame([], $manager->acquired);
-        $this->assertSame('disabled', $manager->installedMap()['Evil']['status']);
+        $holder = (new PluginManager($this->container))->setDirectories($this->active, $this->disabled);
+        $holder->withPluginLocks(['Alpha', 'Beta'], function () use ($id, $path, $snapshot, $invalid): void {
+            unlink($this->active . '/.modmenu-journal-open-' . $id . '.php');
+            $this->assertSame([], $this->manager->recoverInterrupted($recovery));
+            $this->assertSame(['status' => 'busy', 'plugins' => ['Alpha', 'Beta']], $recovery);
+            $this->assertSame($snapshot, file_get_contents($path));
+            $this->assertFileDoesNotExist($invalid);
+        });
+
+        $this->assertSame(['A damaged ModMenu journal was set aside: ' . $id], $this->manager->recoverInterrupted());
+        $this->assertSame('disabled', $this->manager->installedMap()['Alpha']['status']);
         $this->assertFileDoesNotExist($path);
-        $this->assertSame($backup, file_get_contents($dir . '/' . $id . '.invalid'));
+        $this->assertSame($snapshot, file_get_contents($invalid));
+    }
+
+    public function testMarkerlessJournalThatClosesDuringLockAcquisitionIsIgnored(): void
+    {
+        // Mutation: report damage from the scan even though the owner completed close.
+        $dir = $this->journalInterruptedMove();
+        [$id] = OperationJournal::pending($dir);
+        $journal = OperationJournal::load($dir, $id, $this->journalKeyFile());
+        unlink($this->active . '/.modmenu-journal-open-' . $id . '.php');
+
+        $manager = (new class ($this->container, $journal) extends PluginManager {
+            public function __construct($container, private ?OperationJournal $closingJournal)
+            {
+                parent::__construct($container);
+            }
+
+            protected function acquirePluginLock(string $name)
+            {
+                $this->closingJournal?->close();
+                $this->closingJournal = null;
+                return parent::acquirePluginLock($name);
+            }
+        })->setDirectories($this->active, $this->disabled);
+
+        $this->assertSame([], $manager->recoverInterrupted($recovery));
+        $this->assertSame(['status' => 'complete', 'plugins' => []], $recovery);
+        $this->assertSame([], OperationJournal::pending($dir));
+        $this->assertFileDoesNotExist($dir . '/' . $id . '.invalid');
+        $this->assertSame('disabled', $manager->installedMap()['Alpha']['status']);
+    }
+
+    public function testRecoveryLeavesOrphanMarkersAloneWithoutARecoveryLock(): void
+    {
+        // Mutation: sweep markers when the journal directory and its recovery lock are absent.
+        $dir = $this->recoveryJournalDir();
+        $marker = $this->active . '/.modmenu-journal-open-0123456789abcdef.php';
+        file_put_contents($marker, "<?php exit; ?>\n" . str_repeat('0', 32));
+        chmod($marker, 0600);
+        $this->assertTrue(touch($marker, time() - 7200));
+        $this->assertDirectoryDoesNotExist($dir);
+
+        $this->assertSame([], $this->manager->recoverInterrupted());
+        $this->assertFileExists($marker);
     }
 
     public function testRecoverySweepsOnlyStaleOrphanMarkers(): void
@@ -2532,18 +2577,15 @@ class PluginManagerTest extends Base
         $dir = $this->recoveryJournalDir();
         [$url, $plan, $alpha] = $this->installWithRequirements();
         $downloader = $this->createMock(ArchiveDownloader::class);
-        $journalPath = null;
-        $savedJournal = $dir . '/interrupted';
-        $downloader->method('download')->willReturnCallback(function (string $download) use ($url, $alpha, $dir, $savedJournal, &$journalPath): string {
+        $savedDir = $dir . '-interrupted';
+        $downloader->method('download')->willReturnCallback(function (string $download) use ($url, $alpha, $dir, $savedDir): string {
             if ($download !== $url) {
                 return $alpha;
             }
 
-            $ids = OperationJournal::pending($dir);
-            if ($ids !== []) {
-                $journalPath = $dir . '/' . $ids[0] . '.json';
-                // Keep the operation open by interrupting journal cleanup.
-                rename($journalPath, $savedJournal);
+            if (OperationJournal::pending($dir) !== []) {
+                // Interrupt close before it can retire the open marker.
+                rename($dir, $savedDir);
             }
             throw new ModMenuException('Target download interrupted.');
         });
@@ -2556,12 +2598,12 @@ class PluginManagerTest extends Base
             $this->assertStringContainsString('Target download interrupted.', $e->getMessage());
         }
 
-        $this->assertFileExists($savedJournal, 'The install must publish an undo journal before downloading the target.');
+        $this->assertCount(1, OperationJournal::pending($savedDir), 'The install must publish an undo journal before downloading the target.');
         // Restore the open journal and the folders as they were when the worker stopped.
         $this->manager->enable('Alpha');
         $this->manager->enable('Beta');
         $this->seedNamespaced('Target', '1.0.0');
-        rename($savedJournal, $journalPath);
+        rename($savedDir, $dir);
 
         $this->assertSame(['An interrupted ModMenu change was rolled back: Target, Alpha, Beta.'], $this->manager->recoverInterrupted());
         $this->assertSame(

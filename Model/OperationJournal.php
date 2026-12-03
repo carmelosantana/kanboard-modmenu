@@ -10,6 +10,8 @@ use Pimple\Container;
  * The caller holds the plugin locks while writing. A recovery scan can read
  * the last published snapshot to find the locks, then reload under those
  * locks before applying any steps.
+ * A DATA_DIR writer can still delete an open journal or replace it with an
+ * earlier snapshot of that same open journal, suppressing or shortening recovery.
  */
 final class OperationJournal
 {
@@ -105,23 +107,24 @@ final class OperationJournal
 
     public function close(): void
     {
+        // Retire the marker durably before removing the journal so old snapshots stay retired.
         if (SecureFile::inspect($this->dir, true, self::damaged(...)) === null
+            || ! self::unlinkMarker(self::markerPath($this->pluginsDir, $this->id))
             || ! @unlink($this->path())) {
             throw new ModMenuException(t('ModMenu could not close its operation journal.'));
         }
         self::syncDirectory($this->dir);
-        if (! self::unlinkMarker(self::markerPath($this->pluginsDir, $this->id))) {
-            throw new ModMenuException(t('ModMenu could not close its operation journal.'));
-        }
     }
 
     public static function quarantine(string $dir, string $id, string $keyFile): bool
     {
-        if (! self::isId($id) || ! @rename($dir.'/'.$id.'.json', $dir.'/'.$id.'.invalid')) {
+        if (! self::isId($id)
+            || ! self::unlinkMarker(self::markerPath(dirname($keyFile), $id))
+            || ! @rename($dir.'/'.$id.'.json', $dir.'/'.$id.'.invalid')) {
             return false;
         }
         self::syncDirectory($dir);
-        return self::unlinkMarker(self::markerPath(dirname($keyFile), $id));
+        return true;
     }
 
     public static function removeStaleMarkers(string $dir, string $keyFile): void
@@ -186,6 +189,23 @@ final class OperationJournal
 
     public static function load(string $dir, string $id, string $keyFile): self
     {
+        $journal = self::readAuthenticated($dir, $id, $keyFile);
+        $marker = self::readGuardedHex(self::markerPath($journal->pluginsDir, $id), self::NONCE_BYTES);
+        if ($marker !== $journal->nonce) {
+            throw new JournalDamaged();
+        }
+
+        return $journal;
+    }
+
+    /** @return list<string> Authenticated lock names even if the writer has removed the marker. */
+    public static function recoveryLocks(string $dir, string $id, string $keyFile): array
+    {
+        return self::readAuthenticated($dir, $id, $keyFile)->locks;
+    }
+
+    private static function readAuthenticated(string $dir, string $id, string $keyFile): self
+    {
         if (! self::isId($id) || SecureFile::inspect($dir, true, self::damaged(...)) === null) {
             throw new JournalDamaged();
         }
@@ -212,12 +232,6 @@ final class OperationJournal
             throw new JournalDamaged();
         }
 
-        $pluginsDir = dirname($keyFile);
-        $marker = self::readGuardedHex(self::markerPath($pluginsDir, $id), self::NONCE_BYTES);
-        if ($marker !== $document->nonce) {
-            throw new JournalDamaged();
-        }
-
         $steps = [];
         $last = array_key_last($document->steps);
         foreach ($document->steps as $i => $step) {
@@ -232,7 +246,7 @@ final class OperationJournal
             throw new JournalDamaged();
         }
 
-        return new self($dir, $id, $pluginsDir, $key, $document->nonce, $document->locks, $steps);
+        return new self($dir, $id, dirname($keyFile), $key, $document->nonce, $document->locks, $steps);
     }
 
     private function writeStep(int $i, array $step): void

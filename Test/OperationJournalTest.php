@@ -23,6 +23,15 @@ function usleep(int $microseconds): void
     \usleep($microseconds);
 }
 
+function fsync($handle): bool
+{
+    $synced = \fsync($handle);
+    if (OperationJournalTest::$afterSync !== null) {
+        (OperationJournalTest::$afterSync)(stream_get_meta_data($handle)['uri']);
+    }
+    return $synced;
+}
+
 class OperationJournalTest extends TestCase
 {
     private const FIXTURE_KEY = '0123456789abcdef0123456789abcdef';
@@ -39,6 +48,7 @@ class OperationJournalTest extends TestCase
 
     public static bool $failLink = false;
     public static ?\Closure $onKeyRetry = null;
+    public static ?\Closure $afterSync = null;
 
     protected function setUp(): void
     {
@@ -52,6 +62,7 @@ class OperationJournalTest extends TestCase
     {
         self::$failLink = false;
         self::$onKeyRetry = null;
+        self::$afterSync = null;
         if (is_dir($this->dir)) {
             foreach (new FilesystemIterator($this->dir) as $entry) {
                 unlink($entry->getPathname());
@@ -313,6 +324,69 @@ class OperationJournalTest extends TestCase
         $document = json_decode(file_get_contents($this->dir.'/'.$id.'.json'), true, flags: JSON_THROW_ON_ERROR);
         $this->assertMatchesRegularExpression('/\A[0-9a-f]{32}\z/', $document['nonce'] ?? '');
         $this->assertSame(self::KEY_GUARD.$document['nonce'], file_get_contents($this->markerFile($id)));
+    }
+
+    /** @dataProvider journalRetirementInterruptions */
+    #[DataProvider('journalRetirementInterruptions')]
+    public function testJournalRetirementCannotReplayAfterInterruption(bool $quarantine, bool $afterJournalRemoval): void
+    {
+        // Mutation: remove or rename the journal before syncing removal of its open marker.
+        $disabled = $this->root.'/disabled';
+        mkdir($disabled, 0700);
+        mkdir($disabled.'/Legacy', 0700);
+        try {
+            $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+            $journal->record(['op' => 'move', 'name' => 'Legacy', 'from' => 'disabled', 'to' => 'active', 'aside' => self::ID]);
+            [$id] = OperationJournal::pending($this->dir);
+            $path = $this->dir.'/'.$id.'.json';
+            $snapshot = file_get_contents($path);
+            $interrupted = new \RuntimeException('Simulated interruption after directory sync');
+            $stopAfterSyncing = $afterJournalRemoval ? $this->dir : $this->root;
+            self::$afterSync = static function (string $syncedPath) use ($stopAfterSyncing, $interrupted): void {
+                if ($syncedPath === $stopAfterSyncing) {
+                    throw $interrupted;
+                }
+            };
+            try {
+                if ($quarantine) {
+                    OperationJournal::quarantine($this->dir, $id, $this->keyFile);
+                } else {
+                    $journal->close();
+                }
+                $this->fail('Expected the journal change to stop at the directory sync.');
+            } catch (\RuntimeException $e) {
+                $this->assertSame($interrupted, $e);
+            } finally {
+                self::$afterSync = null;
+            }
+
+            $this->assertFileDoesNotExist($this->markerFile($id));
+            $this->assertSame($afterJournalRemoval ? [] : [$id], OperationJournal::pending($this->dir));
+            $invalid = $this->dir.'/'.$id.'.invalid';
+            $this->assertFileDoesNotExist($invalid);
+            if ($afterJournalRemoval || $quarantine) {
+                file_put_contents($path, $snapshot);
+                chmod($path, 0600);
+            }
+            $container = new Container(['modMenuPrivateStateDir' => $this->root]);
+            $manager = (new PluginManager($container))->setDirectories($this->root, $disabled);
+            $this->assertSame(['A damaged ModMenu journal was set aside: '.$id], $manager->recoverInterrupted());
+            $this->assertSame($snapshot, file_get_contents($invalid));
+            $this->assertFileDoesNotExist($path);
+            $this->assertDirectoryExists($disabled.'/Legacy');
+            $this->assertDirectoryDoesNotExist($this->root.'/Legacy');
+        } finally {
+            @rmdir($this->root.'/Legacy');
+            @rmdir($disabled.'/Legacy');
+            rmdir($disabled);
+        }
+    }
+
+    public static function journalRetirementInterruptions(): iterable
+    {
+        yield 'close after marker removal' => [false, false];
+        yield 'close after journal removal' => [false, true];
+        yield 'quarantine after marker removal' => [true, false];
     }
 
     /** @dataProvider unsafeMarkers */
