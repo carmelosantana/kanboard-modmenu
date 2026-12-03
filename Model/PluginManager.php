@@ -385,7 +385,7 @@ class PluginManager extends Base
             throw new ModMenuException($message, 0, $e);
         }
 
-        // The commit marker is durable. Cleanup failures leave the journal for finalization.
+        // The commit is published. Cleanup failures leave the journal for recovery.
         $this->journalRecorded(['op' => 'commit']);
         try {
             $this->finalizeCommitted($journal);
@@ -719,6 +719,7 @@ class PluginManager extends Base
             if (! file_exists($previous) && ! is_link($previous)) {
                 continue;
             }
+            $journal->syncForCleanup();
             $discarded = $journal->legacy
                 ? $swap->finalize($name, $step['version'])
                 : $swap->finalizeCopy($name, $step['copy']);
@@ -797,7 +798,7 @@ class PluginManager extends Base
         return $this->container['modMenuJournalKeyFile'] ?? $this->activeDir() . '/' . OperationJournal::KEY_FILE;
     }
 
-    /** Test seam after a journal record is durable. */
+    /** Test seam after a journal record is published. */
     protected function journalRecorded(array $step): void
     {
     }

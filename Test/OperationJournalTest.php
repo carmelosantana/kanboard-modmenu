@@ -144,7 +144,9 @@ class OperationJournalTest extends TestCase
             $synced[] = $path;
             if ($path === $file) {
                 $this->assertSame($inode, fileinode($file));
-                $this->assertSame(self::GUARD.'closed', file_get_contents($file));
+                $contents = file_get_contents($file);
+                $this->assertStringStartsWith(self::GUARD.'closed', $contents);
+                $this->assertGreaterThan(strlen(self::GUARD.'closed'), strlen($contents));
             } elseif (count($synced) === 3) {
                 $this->assertFileDoesNotExist($file);
             } else {
@@ -167,11 +169,18 @@ class OperationJournalTest extends TestCase
         $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         $journal->record(self::REMOVE);
         $file = $this->dir.'/'.$journal->id.'.php';
+        $original = file_get_contents($file);
         if ($failure === 'write') {
             self::$failWritePath = $file;
         } else {
             $failedPath = $failure === 'directory fsync' ? $this->dir : $file;
-            self::$failSync = static fn (string $path): bool => $path === $failedPath;
+            self::$failSync = static function (string $path) use ($failedPath): bool {
+                if ($path !== $failedPath) {
+                    return false;
+                }
+                self::$failSync = null;
+                return true;
+            };
         }
 
         try {
@@ -180,6 +189,7 @@ class OperationJournalTest extends TestCase
         } catch (ModMenuException $error) {
             $this->assertSame('ModMenu could not close its operation journal.', $error->getMessage());
         }
+        $this->assertSame($original, file_get_contents($file));
         $this->assertSame([$journal->id], OperationJournal::pending($this->dir));
         $this->assertSame([self::REMOVE], OperationJournal::load($this->dir, $journal->id, $this->keyFile)->steps());
     }
@@ -189,6 +199,47 @@ class OperationJournalTest extends TestCase
         yield 'write' => ['write'];
         yield 'fsync' => ['fsync'];
         yield 'directory fsync' => ['directory fsync'];
+    }
+
+    public function testFailedTombstoneRestoreReportsCloseFailure(): void
+    {
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        $file = $this->dir.'/'.$journal->id.'.php';
+        $prefix = self::GUARD.'closed';
+        $torn = $prefix.substr(file_get_contents($file), strlen($prefix));
+        self::$failSync = static function (string $path) use ($file): bool {
+            if ($path !== $file) {
+                return false;
+            }
+            self::$failWritePath = $file;
+            return true;
+        };
+
+        try {
+            $journal->close();
+            $this->fail('Expected close to report the failed restore.');
+        } catch (ModMenuException $error) {
+            $this->assertSame('ModMenu could not close its operation journal.', $error->getMessage());
+        }
+        // The failed restore left the tombstone prefix and the rest of the original payload.
+        $this->assertSame($torn, file_get_contents($file));
+        $this->assertSame([], OperationJournal::pending($this->dir, $closed));
+        $this->assertSame([$journal->id], $closed);
+    }
+
+    public function testPendingLocksSkipsJournalUnlinkedDuringScan(): void
+    {
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        $file = $this->dir.'/'.$journal->id.'.php';
+        self::$beforeOpen = function (string $path, string $mode) use ($file): void {
+            if ($path === $file && $mode === 'rb') {
+                self::$beforeOpen = null;
+                $this->assertTrue(unlink($file));
+            }
+        };
+
+        $this->assertSame([], OperationJournal::pendingLocks($this->dir, $this->keyFile, []));
+        $this->assertFileDoesNotExist($file);
     }
 
     /** @dataProvider beginDirectories */

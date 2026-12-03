@@ -19,7 +19,8 @@ class OperationJournal
     private const MAX_JOURNAL_BYTES = 256 * 1024;
     private const KEY_BYTES = 32;
     private const GUARD = "<?php exit; ?>\n";
-    private const CLOSED = self::GUARD.'closed';
+    private const CLOSED_PAYLOAD = 'closed';
+    private const CLOSED = self::GUARD.self::CLOSED_PAYLOAD;
     private const TEMP_SUFFIX = '.tmp.php';
 
     private function __construct(
@@ -154,7 +155,7 @@ class OperationJournal
 
     public function close(): void
     {
-        $failed = static fn () => new ModMenuException(t('ModMenu could not close its operation journal.'));
+        $failed = self::closeFailed(...);
         $path = $this->path();
         try {
             $stat = self::directoryExists($this->dir) ? SecureFile::inspect($path, false, $failed) : null;
@@ -172,14 +173,16 @@ class OperationJournal
                 throw $failed();
             }
             // A failed snapshot publication may have left an older inode in the durable directory.
-            if (! self::syncDirectory($this->dir)) {
-                throw $failed();
-            }
-            if (! self::replaceGuardedPayload($handle, self::CLOSED)) {
+            $this->syncForCleanup();
+            try {
+                self::writeClosePrefix($handle, self::CLOSED_PAYLOAD);
+            } catch (ModMenuException $error) {
                 // Keep the journal available for recovery when the tombstone cannot be synced.
-                self::replaceGuardedPayload($handle, $snapshot);
-                throw $failed();
+                self::writeClosePrefix($handle, substr($snapshot, strlen(self::GUARD), strlen(self::CLOSED_PAYLOAD)));
+                throw $error;
             }
+            // The synced prefix marks the journal closed even if truncation is interrupted.
+            @ftruncate($handle, strlen(self::CLOSED));
             if (! @unlink($path)) {
                 throw $failed();
             }
@@ -190,16 +193,28 @@ class OperationJournal
         self::syncDirectory($this->dir);
     }
 
-    /** @param resource $handle */
-    private static function replaceGuardedPayload($handle, string $contents): bool
+    /** Make the published snapshot durable before discarding anything needed for undo. */
+    public function syncForCleanup(): void
     {
-        // Leave the PHP guard intact even if writing or truncating fails.
-        $payload = substr($contents, strlen(self::GUARD));
-        return @fseek($handle, strlen(self::GUARD)) === 0
-            && @fwrite($handle, $payload) === strlen($payload)
-            && @ftruncate($handle, strlen($contents))
-            && @fflush($handle)
-            && function_exists('fsync') && @fsync($handle);
+        if (! self::syncDirectory($this->dir)) {
+            throw self::closeFailed();
+        }
+    }
+
+    /** @param resource $handle */
+    private static function writeClosePrefix($handle, string $payload): void
+    {
+        if (@fseek($handle, strlen(self::GUARD)) !== 0
+            || @fwrite($handle, $payload) !== strlen($payload)
+            || ! @fflush($handle)
+            || ! function_exists('fsync') || ! @fsync($handle)) {
+            throw self::closeFailed();
+        }
+    }
+
+    private static function closeFailed(): ModMenuException
+    {
+        return new ModMenuException(t('ModMenu could not close its operation journal.'));
     }
 
     public static function quarantine(string $dir, string $id): bool
@@ -271,8 +286,10 @@ class OperationJournal
             return false;
         }
 
-        return $stat !== null && ($stat['mode'] & 07777) === 0600 && $stat['size'] === strlen(self::CLOSED)
-            && self::readPrivateFile($path, $stat, strlen(self::CLOSED) + 1, snapshot: true) === self::CLOSED;
+        $length = strlen(self::CLOSED);
+        return $stat !== null && ($stat['mode'] & 07777) === 0600
+            && $stat['size'] >= $length && $stat['size'] <= self::MAX_JOURNAL_BYTES
+            && self::readPrivateFile($path, $stat, $length, snapshot: true) === self::CLOSED;
     }
 
     /** Remove a tombstone while holding recover.lock. */
@@ -309,7 +326,15 @@ class OperationJournal
             try {
                 $locks[$id] = array_map(PluginName::key(...), self::load($dir, $id, $keyFile)->locks);
             } catch (JournalDamaged) {
-                if (! $ignoreDamaged && ! self::isClosedFile($dir.'/'.$id.'.php')) {
+                if ($ignoreDamaged) {
+                    continue;
+                }
+                $path = $dir.'/'.$id.'.php';
+                if (self::isClosedFile($path)) {
+                    continue;
+                }
+                clearstatcache(true, $path);
+                if (@lstat($path) !== false) {
                     return null;
                 }
             }
@@ -402,7 +427,9 @@ class OperationJournal
             @unlink($temp);
             throw self::writeFailed();
         }
-        if (! self::syncDirectory($this->dir)) {
+        // Rename decides the commit. If a crash loses the rename, recovery rolls back all
+        // applied steps using the prior snapshot. If it survives, recovery finalizes.
+        if (! self::syncDirectory($this->dir) && ($steps[array_key_last($steps)]['op'] ?? null) !== 'commit') {
             throw self::writeFailed();
         }
     }
@@ -490,6 +517,7 @@ class OperationJournal
                 // A writer can rename a new snapshot between the path check and open.
                 $opened = @fstat($handle);
                 if ($opened === false || $opened['uid'] !== $stat['uid'] || $opened['mode'] !== $stat['mode']
+                    || $opened['size'] > self::MAX_JOURNAL_BYTES
                     || ! @flock($handle, LOCK_SH)) {
                     return false;
                 }

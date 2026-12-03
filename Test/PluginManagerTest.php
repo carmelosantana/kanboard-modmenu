@@ -2,6 +2,7 @@
 
 require_once 'tests/units/Base.php';
 require_once __DIR__.'/fixtures/OperationJournalV3.php';
+require_once __DIR__.'/OperationJournalTest.php';
 
 use KanboardTests\units\Base;
 use Kanboard\Plugin\ModMenu\Model\ArchiveDownloader;
@@ -1885,13 +1886,15 @@ class PluginManagerTest extends Base
         }
     }
 
-    public function testReappearingTombstoneIsRemovedOnlyUnderRecoveryLock(): void
+    /** @dataProvider tombstonePayloads */
+    #[\PHPUnit\Framework\Attributes\DataProvider('tombstonePayloads')]
+    public function testReappearingTombstoneIsRemovedOnlyUnderRecoveryLock(string $suffix): void
     {
         // Mutations: list tombstones as pending, quarantine them, or reap them without recover.lock.
         $dir = $this->journalInterruptedMove();
         [$id] = OperationJournal::pending($dir);
         $path = $dir . '/' . $id . '.php';
-        file_put_contents($path, "<?php exit; ?>\nclosed");
+        file_put_contents($path, "<?php exit; ?>\nclosed" . $suffix);
 
         $this->assertSame([], OperationJournal::pending($dir));
         $this->assertSame([], OperationJournal::pendingLocks($dir, $this->journalKeyFile(), []));
@@ -1913,6 +1916,25 @@ class PluginManagerTest extends Base
         $this->assertFalse($recovery['changed']);
         $this->assertFileDoesNotExist($path);
         $this->assertFileDoesNotExist($dir . '/' . $id . '.invalid.php');
+    }
+
+    public static function tombstonePayloads(): iterable
+    {
+        yield 'truncated' => [''];
+        yield 'leftover JSON' => ['"id":"0123456789abcdef","steps":[]}'];
+    }
+
+    public function testGuardedGarbageIsDamaged(): void
+    {
+        $dir = $this->journalInterruptedMove();
+        [$id] = OperationJournal::pending($dir);
+        $path = $dir . '/' . $id . '.php';
+        file_put_contents($path, "<?php exit; ?>\nopen garbage");
+
+        $this->assertNull(OperationJournal::pendingLocks($dir, $this->journalKeyFile(), []));
+        $this->manager->recoverInterrupted($recovery);
+        $this->assertSame('damaged', $recovery['journals'][$id]['outcome']);
+        $this->assertFileExists($dir . '/' . $id . '.invalid.php');
     }
 
     /** @dataProvider failedUndoCases */
@@ -2319,6 +2341,15 @@ class PluginManagerTest extends Base
         }
         $journal->record(['op' => 'commit']);
 
+        OperationJournalTest::$failSync = static fn (string $path): bool => $path === $dir;
+        try {
+            $this->manager->recoverInterrupted($recovery);
+            $this->assertSame('cleanup_pending', $recovery['journals'][$journal->id]['outcome']);
+            $this->assertDirectoryExists($this->active . '/.modmenu-previous-Alpha');
+        } finally {
+            OperationJournalTest::$failSync = null;
+        }
+
         $this->assertSame(['An interrupted ModMenu change was finished: Alpha, Beta.'], $this->manager->recoverInterrupted($recovery));
         $this->assertSame('complete', $recovery['status']);
         $this->assertFalse($recovery['changed']);
@@ -2449,6 +2480,65 @@ class PluginManagerTest extends Base
     {
         yield 'begin' => [1];
         yield 'record' => [2];
+    }
+
+    /** @dataProvider commitSyncFailures */
+    #[\PHPUnit\Framework\Attributes\DataProvider('commitSyncFailures')]
+    public function testCommitPublicationSyncFailureDoesNotUndo(bool $migration, bool $closeFails): void
+    {
+        $dir = $this->recoveryJournalDir();
+        if ($migration) {
+            $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
+            $this->seedPlugin($this->disabled, 'Harbor', '2.0.0');
+            $action = fn () => $this->manager->migrate('ShadcnTheme', []);
+            $expected = ['Harbor' => 'active', 'ShadcnTheme' => 'disabled'];
+        } else {
+            $this->seedPlugin($this->disabled, 'Alpha', '1.0.0');
+            $this->seedPluginWithDeps($this->disabled, 'Target', '1.0.0', [['plugin' => 'Alpha']]);
+            $plan = [['plugin' => 'Alpha', 'action' => 'enable']];
+            $action = fn () => $this->manager->resolveAndActivate('Target', 'enable', '', $plan);
+            $expected = ['Alpha' => 'active', 'Target' => 'active'];
+        }
+
+        $commitId = null;
+        OperationJournalTest::$failSync = function (string $path) use ($dir, $closeFails, &$commitId): bool {
+            if ($path !== $dir) {
+                return false;
+            }
+            if ($commitId !== null) {
+                return $closeFails;
+            }
+            foreach (OperationJournal::pending($dir) as $id) {
+                if (OperationJournal::load($dir, $id, $this->journalKeyFile())->isCommitted()) {
+                    $commitId = $id;
+                    return true;
+                }
+            }
+            return false;
+        };
+        try {
+            $action();
+        } finally {
+            OperationJournalTest::$failSync = null;
+        }
+        $this->assertNotNull($commitId, 'The sync after publishing the on-disk commit must fail.');
+        $this->assertSame($closeFails ? [$commitId] : [], OperationJournal::pending($dir));
+        $this->assertSame($expected, array_column($this->manager->listInstalled(), 'status', 'name'));
+        if ($closeFails) {
+            $this->assertTrue(OperationJournal::load($dir, $commitId, $this->journalKeyFile())->isCommitted());
+            $this->manager->recoverInterrupted($recovery);
+            $this->assertSame('finished', $recovery['journals'][$commitId]['outcome']);
+            $this->assertSame([], OperationJournal::pending($dir));
+            $this->assertSame($expected, array_column($this->manager->listInstalled(), 'status', 'name'));
+        }
+    }
+
+    public static function commitSyncFailures(): iterable
+    {
+        yield 'migration, close succeeds' => [true, false];
+        yield 'migration, close fails' => [true, true];
+        yield 'activation, close succeeds' => [false, false];
+        yield 'activation, close fails' => [false, true];
     }
 
     public function testMigrationCloseFailureAfterSuccessfulUndoReportsCompleteRollback(): void
