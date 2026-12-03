@@ -453,7 +453,7 @@ class ControllerFlowTest extends Base
         $this->assertSame('disabled', $installed['ShadcnTheme']['status']);
     }
 
-    public function testRunMigrateFlashesTheCleanupWarningWithSuccess(): void
+    public function testRunMigrateFlashesTheCleanupWarningAsFailure(): void
     {
         $warning = "The migration finished, but ModMenu couldn&#039;t remove an old copy (journal 0123456789abcdef). Other plugins can still be changed. ModMenu retries the cleanup on each visit.";
         $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
@@ -466,8 +466,12 @@ class ControllerFlowTest extends Base
         $this->controller($manager)->runMigrate();
 
         $this->assertSame([
-            'success' => 'Migrated ShadcnTheme to Harbor. ShadcnTheme stays installed but disabled. ' . $warning,
+            'failure' => 'Migrated ShadcnTheme to Harbor. ShadcnTheme stays installed but disabled. ' . $warning,
         ], $this->flashes);
+        $this->assertSame([$this->container['helper']->url->to('ModMenuController', 'show', ['plugin' => 'ModMenu'])], $this->redirects);
+        $installed = $manager->installedMap();
+        $this->assertSame('active', $installed['Harbor']['status']);
+        $this->assertSame('disabled', $installed['ShadcnTheme']['status']);
     }
 
     public function testRunMigratePromptsToResolveSuccessorRequirementsAndContinuesAfterConfirmation()

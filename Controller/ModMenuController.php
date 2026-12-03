@@ -677,7 +677,12 @@ class ModMenuController extends BaseController
                 return;
             }
             $message = t('Migrated %s to %s. %s stays installed but disabled.', $name, $successor, $name);
-            $this->flashSuccess(trim($message . ' ' . $manager->migrationCleanupWarning()));
+            $warning = $manager->migrationCleanupWarning();
+            if ($warning === '') {
+                $this->flashSuccess($message);
+            } else {
+                $this->flashFailure($message . ' ' . $warning);
+            }
         } catch (ModMenuException $e) {
             $this->flashFailure($e->getMessage());
         }
