@@ -19,7 +19,8 @@ class OperationJournal
     private const MAX_JOURNAL_BYTES = 256 * 1024;
     private const KEY_BYTES = 32;
     private const GUARD = "<?php exit; ?>\n";
-    private const KEY_TEMP_SUFFIX = '.tmp.php';
+    private const CLOSED = self::GUARD.'closed';
+    private const TEMP_SUFFIX = '.tmp.php';
 
     private function __construct(
         private readonly string $dir,
@@ -69,8 +70,9 @@ class OperationJournal
         $journal = new self($dir, $id, $key, $lockNames);
         $journal->write([]);
         // Persist the new directories and key before the caller begins changing plugins.
-        self::syncDirectory(dirname($dir));
-        self::syncDirectory(dirname($keyFile));
+        if (! self::syncDirectory(dirname($dir)) || ! self::syncDirectory(dirname($keyFile))) {
+            throw self::writeFailed();
+        }
 
         return $journal;
     }
@@ -88,7 +90,7 @@ class OperationJournal
 
         $path = $journal->path();
         if (SecureFile::inspect($path, false, self::damaged(...)) === null) {
-            $temp = $dir.'/'.$id.'.'.bin2hex(random_bytes(8)).'.php.tmp';
+            $temp = $dir.'/'.$id.'.'.bin2hex(random_bytes(8)).self::TEMP_SUFFIX;
             $journal->writeTemp($temp, $steps);
             try {
                 // The recovery lock serializes imports on filesystems without hard links.
@@ -152,10 +154,52 @@ class OperationJournal
 
     public function close(): void
     {
-        if (! self::directoryExists($this->dir) || ! @unlink($this->path())) {
-            throw new ModMenuException(t('ModMenu could not close its operation journal.'));
+        $failed = static fn () => new ModMenuException(t('ModMenu could not close its operation journal.'));
+        $path = $this->path();
+        try {
+            $stat = self::directoryExists($this->dir) ? SecureFile::inspect($path, false, $failed) : null;
+        } catch (JournalDamaged) {
+            throw $failed();
         }
+        if ($stat === null || ($stat['mode'] & 07777) !== 0600 || $stat['size'] > self::MAX_JOURNAL_BYTES
+            || ($handle = @fopen($path, 'r+b')) === false) {
+            throw $failed();
+        }
+        try {
+            if (! @flock($handle, LOCK_EX) || ! SecureFile::sameFile($handle, $stat)
+                || ($snapshot = @stream_get_contents($handle, self::MAX_JOURNAL_BYTES + 1)) === false
+                || strlen($snapshot) > self::MAX_JOURNAL_BYTES || ! str_starts_with($snapshot, self::GUARD)) {
+                throw $failed();
+            }
+            // A failed snapshot publication may have left an older inode in the durable directory.
+            if (! self::syncDirectory($this->dir)) {
+                throw $failed();
+            }
+            if (! self::replaceGuardedPayload($handle, self::CLOSED)) {
+                // Keep the journal available for recovery when the tombstone cannot be synced.
+                self::replaceGuardedPayload($handle, $snapshot);
+                throw $failed();
+            }
+            if (! @unlink($path)) {
+                throw $failed();
+            }
+        } finally {
+            fclose($handle);
+        }
+        // An unlink lost to a crash can only bring back the synced tombstone.
         self::syncDirectory($this->dir);
+    }
+
+    /** @param resource $handle */
+    private static function replaceGuardedPayload($handle, string $contents): bool
+    {
+        // Leave the PHP guard intact even if writing or truncating fails.
+        $payload = substr($contents, strlen(self::GUARD));
+        return @fseek($handle, strlen(self::GUARD)) === 0
+            && @fwrite($handle, $payload) === strlen($payload)
+            && @ftruncate($handle, strlen($contents))
+            && @fflush($handle)
+            && function_exists('fsync') && @fsync($handle);
     }
 
     public static function quarantine(string $dir, string $id): bool
@@ -172,7 +216,7 @@ class OperationJournal
         }
         // Only publish a guarded, owner-only file under the quarantine name.
         if ($stat === null || ($stat['mode'] & 07777) !== 0600
-            || self::readSameFile($path, $stat, strlen(self::GUARD)) !== self::GUARD
+            || self::readPrivateFile($path, $stat, strlen(self::GUARD)) !== self::GUARD
             || ! @rename($path, $dir.'/'.$id.'.invalid.php')) {
             return false;
         }
@@ -192,8 +236,9 @@ class OperationJournal
     }
 
     /** @return list<string> */
-    public static function pending(string $dir): array
+    public static function pending(string $dir, ?array &$closed = null): array
     {
+        $closed = [];
         if (! self::directoryExists($dir)) {
             return [];
         }
@@ -206,11 +251,41 @@ class OperationJournal
         $ids = [];
         foreach ($files as $file) {
             if (preg_match('/\A[0-9a-f]{16}\.php\z/', $file) === 1) {
-                $ids[] = substr($file, 0, -4);
+                $id = substr($file, 0, -4);
+                if (self::isClosedFile($dir.'/'.$file)) {
+                    $closed[] = $id;
+                } else {
+                    $ids[] = $id;
+                }
             }
         }
 
         return $ids;
+    }
+
+    private static function isClosedFile(string $path): bool
+    {
+        try {
+            $stat = SecureFile::inspect($path, false, self::damaged(...));
+        } catch (JournalDamaged) {
+            return false;
+        }
+
+        return $stat !== null && ($stat['mode'] & 07777) === 0600 && $stat['size'] === strlen(self::CLOSED)
+            && self::readPrivateFile($path, $stat, strlen(self::CLOSED) + 1, snapshot: true) === self::CLOSED;
+    }
+
+    /** Remove a tombstone while holding recover.lock. */
+    public static function removeClosed(string $dir, string $id): bool
+    {
+        $path = $dir.'/'.$id.'.php';
+        if (! self::isId($id) || ! self::directoryExists($dir) || ! self::isClosedFile($path)) {
+            return false;
+        }
+        if (@unlink($path)) {
+            self::syncDirectory($dir);
+        }
+        return true;
     }
 
     /**
@@ -234,7 +309,7 @@ class OperationJournal
             try {
                 $locks[$id] = array_map(PluginName::key(...), self::load($dir, $id, $keyFile)->locks);
             } catch (JournalDamaged) {
-                if (! $ignoreDamaged) {
+                if (! $ignoreDamaged && ! self::isClosedFile($dir.'/'.$id.'.php')) {
                     return null;
                 }
             }
@@ -251,7 +326,7 @@ class OperationJournal
         $path = $dir.'/'.$id.'.php';
         $stat = SecureFile::inspect($path, false, self::damaged(...));
         if ($stat === null || ($stat['mode'] & 07777) !== 0600 || $stat['size'] > self::MAX_JOURNAL_BYTES
-            || ($contents = @file_get_contents($path, false, null, 0, self::MAX_JOURNAL_BYTES + 1)) === false
+            || ($contents = self::readPrivateFile($path, $stat, self::MAX_JOURNAL_BYTES + 1, snapshot: true)) === false
             || strlen($contents) > self::MAX_JOURNAL_BYTES || ! str_starts_with($contents, self::GUARD)) {
             throw new JournalDamaged();
         }
@@ -321,13 +396,15 @@ class OperationJournal
     {
         $this->ensureDir();
         $path = $this->path();
-        $temp = $path.'.tmp';
+        $temp = $this->dir.'/'.$this->id.self::TEMP_SUFFIX;
         $this->writeTemp($temp, $steps);
         if (! @rename($temp, $path)) {
             @unlink($temp);
             throw self::writeFailed();
         }
-        self::syncDirectory($this->dir);
+        if (! self::syncDirectory($this->dir)) {
+            throw self::writeFailed();
+        }
     }
 
     private function writeTemp(string $temp, array $steps): void
@@ -384,7 +461,7 @@ class OperationJournal
                 return null;
             }
             if (($stat['mode'] & 07777) !== 0600 || $stat['size'] > $length
-                || ($contents = self::readSameFile($path, $stat, $length + 1)) === false) {
+                || ($contents = self::readPrivateFile($path, $stat, $length + 1)) === false) {
                 throw new JournalDamaged();
             }
             if (strlen($contents) === $length && str_starts_with($contents, self::GUARD)) {
@@ -402,14 +479,24 @@ class OperationJournal
         } while (true);
     }
 
-    private static function readSameFile(string $path, array $stat, int $limit): string|false
+    private static function readPrivateFile(string $path, array $stat, int $limit, bool $snapshot = false): string|false
     {
         $handle = @fopen($path, 'rb');
         if ($handle === false) {
             return false;
         }
         try {
-            return SecureFile::sameFile($handle, $stat) ? @stream_get_contents($handle, $limit) : false;
+            if ($snapshot) {
+                // A writer can rename a new snapshot between the path check and open.
+                $opened = @fstat($handle);
+                if ($opened === false || $opened['uid'] !== $stat['uid'] || $opened['mode'] !== $stat['mode']
+                    || ! @flock($handle, LOCK_SH)) {
+                    return false;
+                }
+            } elseif (! SecureFile::sameFile($handle, $stat)) {
+                return false;
+            }
+            return @stream_get_contents($handle, $limit);
         } finally {
             fclose($handle);
         }
@@ -419,7 +506,7 @@ class OperationJournal
     {
         $contents = self::GUARD.bin2hex(random_bytes(self::KEY_BYTES));
         if (function_exists('link')) {
-            $temp = self::keyTempPrefix($path).bin2hex(random_bytes(8)).self::KEY_TEMP_SUFFIX;
+            $temp = self::keyTempPrefix($path).bin2hex(random_bytes(8)).self::TEMP_SUFFIX;
             if (! self::writeExclusive($temp, $contents, self::keyCreateFailed(...))) {
                 throw self::keyCreateFailed();
             }
@@ -448,7 +535,7 @@ class OperationJournal
     {
         $dir = dirname($path);
         $prefix = basename(self::keyTempPrefix($path));
-        $pattern = '/\A'.preg_quote($prefix, '/').'[0-9a-f]{16}'.preg_quote(self::KEY_TEMP_SUFFIX, '/').'\z/';
+        $pattern = '/\A'.preg_quote($prefix, '/').'[0-9a-f]{16}'.preg_quote(self::TEMP_SUFFIX, '/').'\z/';
         $cutoff = time() - 3600;
         foreach (@scandir($dir) ?: [] as $file) {
             if (preg_match($pattern, $file) !== 1) {

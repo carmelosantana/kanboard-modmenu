@@ -421,10 +421,10 @@ class PluginManager extends Base
         try {
             SecureFile::inspect($stateDir, true, $damaged);
             $path = $journalPath;
-            $pending = OperationJournal::pending($dir);
+            $pending = OperationJournal::pending($dir, $closed);
             $path = $legacyPath;
             $legacy = LegacyJournal::pending($legacyDir, $keyFile);
-            if ($pending === [] && $legacy === []) {
+            if ($pending === [] && $legacy === [] && $closed === []) {
                 // Expired temporary files can be removed without opening a recovery lock.
                 $this->removeStaleJournalTemps($dir);
                 return [];
@@ -453,7 +453,10 @@ class PluginManager extends Base
                 }
 
                 $path = $journalPath;
-                $pending = OperationJournal::pending($dir);
+                $pending = OperationJournal::pending($dir, $closed);
+                foreach ($closed as $id) {
+                    OperationJournal::removeClosed($dir, $id);
+                }
                 foreach ($pending as $id) {
                     if (($imports[$id]['outcome'] ?? null) !== 'damaged_stuck') {
                         $this->recoverJournal($dir, $id, $recovery);
@@ -669,6 +672,9 @@ class PluginManager extends Base
             $damaged = static fn () => new JournalDamaged();
             SecureFile::inspect(dirname($dir), true, $damaged);
             SecureFile::inspect($dir, true, $damaged);
+            if (OperationJournal::removeClosed($dir, $id)) {
+                return;
+            }
             clearstatcache(true, $path);
             if (@lstat($path) === false) {
                 return;
@@ -686,7 +692,7 @@ class PluginManager extends Base
     {
         $cutoff = time() - 3600;
         foreach (@scandir($dir) ?: [] as $file) {
-            if (preg_match('/\A[0-9a-f]{16}(?:\.[0-9a-f]{16})?\.php\.tmp\z/', $file) !== 1) {
+            if (preg_match('/\A[0-9a-f]{16}(?:\.[0-9a-f]{16})?\.tmp\.php\z/', $file) !== 1) {
                 continue;
             }
             $path = $dir . '/' . $file;

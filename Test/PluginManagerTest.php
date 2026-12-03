@@ -7,6 +7,7 @@ use KanboardTests\units\Base;
 use Kanboard\Plugin\ModMenu\Model\ArchiveDownloader;
 use Kanboard\Plugin\ModMenu\Model\GithubUrl;
 use Kanboard\Plugin\ModMenu\Model\OperationJournal;
+use Kanboard\Plugin\ModMenu\Model\OperationJournalTest;
 use Kanboard\Plugin\ModMenu\Model\PluginArchive;
 use Kanboard\Plugin\ModMenu\Model\PluginManager;
 use Kanboard\Plugin\ModMenu\Model\PluginSwap;
@@ -1809,6 +1810,36 @@ class PluginManagerTest extends Base
         }
     }
 
+    public function testReappearingTombstoneIsRemovedOnlyUnderRecoveryLock(): void
+    {
+        // Mutations: list tombstones as pending, quarantine them, or reap them without recover.lock.
+        $dir = $this->journalInterruptedMove();
+        [$id] = OperationJournal::pending($dir);
+        $path = $dir . '/' . $id . '.php';
+        file_put_contents($path, "<?php exit; ?>\nclosed");
+
+        $this->assertSame([], OperationJournal::pending($dir));
+        $this->assertSame([], OperationJournal::pendingLocks($dir, $this->journalKeyFile(), []));
+        $this->assertFileExists($path);
+        $this->manager->enable('Alpha');
+        $this->assertDirectoryExists($this->active . '/Alpha');
+
+        $lock = fopen(dirname($dir) . '/recover.lock', 'x');
+        chmod(dirname($dir) . '/recover.lock', 0600);
+        try {
+            $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
+            $this->assertSame([], $this->manager->recoverInterrupted());
+            $this->assertFileExists($path);
+        } finally {
+            fclose($lock);
+        }
+        $this->assertSame([], $this->manager->recoverInterrupted($recovery));
+        $this->assertSame([], $recovery['journals']);
+        $this->assertFalse($recovery['changed']);
+        $this->assertFileDoesNotExist($path);
+        $this->assertFileDoesNotExist($dir . '/' . $id . '.invalid.php');
+    }
+
     /** @dataProvider failedUndoCases */
     #[\PHPUnit\Framework\Attributes\DataProvider('failedUndoCases')]
     public function testFailedUndoKeepsTheJournal(bool $moveFirst): void
@@ -2295,18 +2326,56 @@ class PluginManagerTest extends Base
 
     public function testStrayTmpIsRemoved(): void
     {
+        // Mutation: keep matching the old .php.tmp suffix.
         $dir = $this->recoveryJournalDir();
         mkdir($dir, 0700, true);
-        $old = $dir . '/0123456789abcdef.php.tmp';
-        $recent = $dir . '/fedcba9876543210.php.tmp';
+        $old = $dir . '/0123456789abcdef.tmp.php';
+        $oldImport = $dir . '/0123456789abcdef.fedcba9876543210.tmp.php';
+        $recent = $dir . '/fedcba9876543210.tmp.php';
         touch($old, time() - 3601);
+        touch($oldImport, time() - 3601);
         touch($recent);
         chmod($old, 0600);
+        chmod($oldImport, 0600);
         chmod($recent, 0600);
 
         $this->assertSame([], $this->manager->recoverInterrupted());
         $this->assertFileDoesNotExist($old);
+        $this->assertFileDoesNotExist($oldImport);
         $this->assertFileExists($recent);
+    }
+
+    /** @dataProvider journalPublicationFailures */
+    #[\PHPUnit\Framework\Attributes\DataProvider('journalPublicationFailures')]
+    public function testMigrationDoesNotMovePluginsAfterJournalSyncFailure(int $failAt): void
+    {
+        // Mutations: ignore the directory fsync failure, or move the old plugin before recording its undo.
+        $dir = $this->recoveryJournalDir();
+        $this->seedPlugin($this->active, 'ShadcnTheme', '1.3.0', ['deprecated' => ['superseded_by' => 'Harbor']]);
+        $this->seedPlugin($this->disabled, 'Harbor', '2.0.0');
+        $manager = (new MigrationTestPluginManager($this->container))->setDirectories($this->active, $this->disabled);
+        $manager->beforeDisable = fn () => $this->fail('The plugin move must not run.');
+        $syncs = 0;
+        OperationJournalTest::$failSync = static function (string $path) use ($dir, $failAt, &$syncs): bool {
+            return $path === $dir && ++$syncs === $failAt;
+        };
+        try {
+            $manager->migrate('ShadcnTheme', []);
+            $this->fail('Expected migration to fail.');
+        } catch (ModMenuException $error) {
+            $this->assertStringContainsString('ModMenu could not write its operation journal.', $error->getMessage());
+        } finally {
+            OperationJournalTest::$failSync = null;
+        }
+        $this->assertDirectoryExists($this->active . '/ShadcnTheme');
+        $this->assertDirectoryExists($this->disabled . '/Harbor');
+        $this->assertSame([], glob($dir . '/*tmp*'));
+    }
+
+    public static function journalPublicationFailures(): iterable
+    {
+        yield 'begin' => [1];
+        yield 'record' => [2];
     }
 
     public function testMigrationCloseFailureAfterSuccessfulUndoReportsCompleteRollback(): void

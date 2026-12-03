@@ -28,11 +28,22 @@ function usleep(int $microseconds): void
 function fsync($handle): bool
 {
     $path = stream_get_meta_data($handle)['uri'];
-    $synced = \fsync($handle);
+    $synced = ! (OperationJournalTest::$failSync?->__invoke($path) ?? false) && \fsync($handle);
     if (OperationJournalTest::$afterSync !== null) {
         (OperationJournalTest::$afterSync)($path);
     }
     return $synced;
+}
+
+function fwrite($handle, string $contents): int|false
+{
+    return stream_get_meta_data($handle)['uri'] === OperationJournalTest::$failWritePath ? false : \fwrite($handle, $contents);
+}
+
+function fopen(string $path, string $mode)
+{
+    OperationJournalTest::$beforeOpen?->__invoke($path, $mode);
+    return \fopen($path, $mode);
 }
 
 class OperationJournalTest extends TestCase
@@ -53,6 +64,9 @@ class OperationJournalTest extends TestCase
     public static bool $failLink = false;
     public static ?\Closure $onKeyRetry = null;
     public static ?\Closure $afterSync = null;
+    public static ?\Closure $failSync = null;
+    public static ?string $failWritePath = null;
+    public static ?\Closure $beforeOpen = null;
 
     protected function setUp(): void
     {
@@ -67,6 +81,9 @@ class OperationJournalTest extends TestCase
         self::$failLink = false;
         self::$onKeyRetry = null;
         self::$afterSync = null;
+        self::$failSync = null;
+        self::$failWritePath = null;
+        self::$beforeOpen = null;
         if (! is_dir($this->root)) {
             return;
         }
@@ -114,20 +131,92 @@ class OperationJournalTest extends TestCase
         $this->assertSame([], glob($this->root.'/.modmenu-journal-open-*'));
     }
 
-    public function testCloseIsOneUnlink(): void
+    public function testCloseSyncsTombstoneBeforeUnlink(): void
     {
+        // Mutations: skip either durability check, sync the tombstone after unlink, or replace its inode.
         $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         [$id] = OperationJournal::pending($this->dir);
+        $file = $this->dir.'/'.$id.'.php';
+        $inode = fileinode($file);
         $synced = [];
-        self::$afterSync = static function (string $path) use (&$synced): void {
+        self::$failSync = fn (string $path): bool => $path === $this->dir && ! file_exists($file);
+        self::$afterSync = function (string $path) use (&$synced, $file, $inode): void {
             $synced[] = $path;
+            if ($path === $file) {
+                $this->assertSame($inode, fileinode($file));
+                $this->assertSame(self::GUARD.'closed', file_get_contents($file));
+            } elseif (count($synced) === 3) {
+                $this->assertFileDoesNotExist($file);
+            } else {
+                $this->assertFileExists($file);
+            }
         };
 
         $journal->close();
 
         $this->assertSame([], OperationJournal::pending($this->dir));
         $this->assertSame([], glob($this->dir.'/'.$id.'.*'));
-        $this->assertSame([$this->dir], $synced);
+        $this->assertSame([$this->dir, $file, $this->dir], $synced);
+    }
+
+    /** @dataProvider closeFailures */
+    #[DataProvider('closeFailures')]
+    public function testFailedTombstoneLeavesJournalPending(string $failure): void
+    {
+        // Mutations: ignore a failed fsync or write, or leave a tombstone after a failed fsync.
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        $journal->record(self::REMOVE);
+        $file = $this->dir.'/'.$journal->id.'.php';
+        if ($failure === 'write') {
+            self::$failWritePath = $file;
+        } else {
+            $failedPath = $failure === 'directory fsync' ? $this->dir : $file;
+            self::$failSync = static fn (string $path): bool => $path === $failedPath;
+        }
+
+        try {
+            $journal->close();
+            $this->fail('Expected close to fail.');
+        } catch (ModMenuException $error) {
+            $this->assertSame('ModMenu could not close its operation journal.', $error->getMessage());
+        }
+        $this->assertSame([$journal->id], OperationJournal::pending($this->dir));
+        $this->assertSame([self::REMOVE], OperationJournal::load($this->dir, $journal->id, $this->keyFile)->steps());
+    }
+
+    public static function closeFailures(): iterable
+    {
+        yield 'write' => ['write'];
+        yield 'fsync' => ['fsync'];
+        yield 'directory fsync' => ['directory fsync'];
+    }
+
+    /** @dataProvider beginDirectories */
+    #[DataProvider('beginDirectories')]
+    public function testBeginFailsWhenDirectoryCannotBeSynced(string $directory): void
+    {
+        // Mutation: ignore the fsync result for the snapshot directory, state directory or key directory.
+        $path = match ($directory) {
+            'journal' => $this->dir,
+            'state' => dirname($this->dir),
+            'key' => $this->root,
+        };
+        self::$failSync = static fn (string $candidate): bool => $candidate === $path;
+
+        try {
+            OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+            $this->fail('Expected begin to fail.');
+        } catch (ModMenuException $error) {
+            $this->assertSame('ModMenu could not write its operation journal.', $error->getMessage());
+        }
+        $this->assertSame([], glob($this->dir.'/*tmp*'));
+    }
+
+    public static function beginDirectories(): iterable
+    {
+        yield 'journal directory' => ['journal'];
+        yield 'state directory' => ['state'];
+        yield 'key directory' => ['key'];
     }
 
     public function testClosedJournalCannotBeReplayed(): void
@@ -255,11 +344,16 @@ class OperationJournalTest extends TestCase
 
     public function testWriteIsAtomic(): void
     {
-        // Mutation: write directly to .php instead of renaming the .php.tmp file.
+        // Mutations: write directly to .php, or use a temp whose extension is not .php.
         $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
         [$id] = OperationJournal::pending($this->dir);
         $file = $this->dir.'/'.$id.'.php';
         $old = fopen($file, 'rb');
+        $temp = $this->dir.'/'.$id.'.tmp.php';
+        $synced = [];
+        self::$afterSync = static function (string $path) use (&$synced): void {
+            $synced[] = $path;
+        };
         try {
             $journal->record(self::REMOVE);
             $this->assertSame(
@@ -270,10 +364,40 @@ class OperationJournalTest extends TestCase
             fclose($old);
         }
 
-        file_put_contents($file.'.tmp', self::GUARD.'{');
-        chmod($file.'.tmp', 0600);
+        $this->assertSame([$temp, $this->dir], $synced);
+        file_put_contents($temp, self::GUARD.'{');
+        chmod($temp, 0600);
         $this->assertSame([$id], OperationJournal::pending($this->dir));
         $this->assertSame([self::REMOVE], OperationJournal::load($this->dir, $id, $this->keyFile)->steps());
+    }
+
+    public function testAdoptUsesAPhpTemp(): void
+    {
+        // Mutation: use .php.tmp for the adopted snapshot.
+        $this->writeFixtureKey();
+        $synced = [];
+        self::$afterSync = static function (string $path) use (&$synced): void {
+            $synced[] = $path;
+        };
+        OperationJournal::adopt($this->dir, self::ID, self::LOCKS, [self::LEGACY_REMOVE], $this->keyFile);
+
+        $this->assertMatchesRegularExpression('/\A'.self::ID.'\.[0-9a-f]{16}\.tmp\.php\z/', basename($synced[0]));
+        $this->assertSame([self::ID], OperationJournal::pending($this->dir));
+    }
+
+    public function testLoadAcceptsAnAtomicallyReplacedSnapshot(): void
+    {
+        // Mutation: reject a valid replacement because its inode differs from the initial stat.
+        $journal = OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+        $file = $this->dir.'/'.$journal->id.'.php';
+        self::$beforeOpen = static function (string $path, string $mode) use ($file, $journal): void {
+            if ($path === $file && $mode === 'rb') {
+                self::$beforeOpen = null;
+                $journal->record(self::REMOVE);
+            }
+        };
+
+        $this->assertSame([self::REMOVE], OperationJournal::load($this->dir, $journal->id, $this->keyFile)->steps());
     }
 
     /** @dataProvider commitRecords */
