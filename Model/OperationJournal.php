@@ -125,7 +125,11 @@ final class OperationJournal
         if (! self::isId($id)) {
             return false;
         }
-        self::retireMarker(self::markerPath(dirname($keyFile), $id), self::writeFailed(...));
+        try {
+            self::retireMarker(self::markerPath(dirname($keyFile), $id), self::writeFailed(...));
+        } catch (ModMenuException) {
+            return false;
+        }
         if (! @rename($dir.'/'.$id.'.json', $dir.'/'.$id.'.invalid')) {
             return false;
         }
@@ -168,12 +172,23 @@ final class OperationJournal
     /** @param callable(): ModMenuException $failed */
     private static function retireMarker(string $path, callable $failed): void
     {
-        $stat = SecureFile::inspect($path, false, $failed);
+        try {
+            $stat = SecureFile::inspect($path, false, self::damaged(...));
+        } catch (JournalDamaged) {
+            $stat = false;
+        }
         if ($stat === null) {
             return;
         }
-        if (($stat['mode'] & 07777) !== 0600 || ! function_exists('fsync')
-            || ($handle = @fopen($path, 'r+b')) === false) {
+        if ($stat === false || ($stat['mode'] & 07777) !== 0600) {
+            // Unsafe markers cannot authorize recovery. Remove the entry without opening it.
+            if (! @unlink($path)) {
+                throw $failed();
+            }
+            self::syncDirectory(dirname($path));
+            return;
+        }
+        if (! function_exists('fsync') || ($handle = @fopen($path, 'r+b')) === false) {
             throw $failed();
         }
 

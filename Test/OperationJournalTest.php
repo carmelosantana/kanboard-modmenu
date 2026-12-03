@@ -469,6 +469,76 @@ class OperationJournalTest extends TestCase
         $this->assertSame([$id], OperationJournal::pending($this->dir));
     }
 
+    /** @dataProvider markerCleanupCases */
+    #[DataProvider('markerCleanupCases')]
+    public function testRecoveryContinuesAfterDamagedJournalMarkers(int $mode, bool $failSync): void
+    {
+        // Mutations: refuse to unlink unsafe markers, follow a marker symlink, or propagate a retirement failure.
+        $disabled = $this->root.'/disabled';
+        mkdir($disabled, 0700);
+        mkdir($disabled.'/Legacy', 0700);
+        try {
+            for ($i = 0; $i < 3; $i++) {
+                OperationJournal::begin($this->dir, self::LOCKS, $this->keyFile);
+            }
+            [$damaged, $linked, $valid] = OperationJournal::pending($this->dir);
+            $damagedPath = $this->dir.'/'.$damaged.'.json';
+            file_put_contents($damagedPath, '{');
+            $marker = $this->markerFile($damaged);
+            $original = file_get_contents($marker);
+            chmod($marker, $mode);
+
+            $symlink = $this->markerFile($linked);
+            $target = $symlink.'.target';
+            $targetContents = file_get_contents($symlink);
+            rename($symlink, $target);
+            symlink($target, $symlink);
+
+            OperationJournal::load($this->dir, $valid, $this->keyFile)
+                ->record(['op' => 'move', 'name' => 'Legacy', 'from' => 'disabled', 'to' => 'active', 'aside' => self::ID]);
+            $orphan = $this->markerFile(self::ID);
+            file_put_contents($orphan, self::TOMBSTONE);
+            chmod($orphan, 0600);
+            touch($orphan, time() - 7200);
+
+            if ($failSync) {
+                self::$failSyncFor = $marker;
+            }
+            $container = new Container(['modMenuPrivateStateDir' => $this->root]);
+            $manager = (new PluginManager($container))->setDirectories($this->root, $disabled);
+            $this->assertSame([
+                ($failSync ? 'ModMenu could not set aside a damaged operation journal: ' : 'A damaged ModMenu journal was set aside: ').$damaged,
+                'A damaged ModMenu journal was set aside: '.$linked,
+                'An interrupted ModMenu change was rolled back: Legacy, Successor.',
+            ], $manager->recoverInterrupted());
+
+            $this->assertSame($failSync ? [$damaged] : [], OperationJournal::pending($this->dir));
+            if ($failSync) {
+                $this->assertSame($original, file_get_contents($marker));
+            } else {
+                $this->assertFileDoesNotExist($marker);
+                $this->assertFileExists($this->dir.'/'.$damaged.'.invalid');
+            }
+            $this->assertFalse(is_link($symlink));
+            $this->assertSame($targetContents, file_get_contents($target));
+            $this->assertFileExists($this->dir.'/'.$linked.'.invalid');
+            $this->assertDirectoryExists($this->root.'/Legacy');
+            $this->assertDirectoryDoesNotExist($disabled.'/Legacy');
+            $this->assertFileDoesNotExist($orphan);
+        } finally {
+            @rmdir($this->root.'/Legacy');
+            @rmdir($disabled.'/Legacy');
+            rmdir($disabled);
+        }
+    }
+
+    public static function markerCleanupCases(): iterable
+    {
+        yield 'group-readable marker' => [0644, false];
+        yield 'owner-only marker with the wrong mode' => [0400, false];
+        yield 'marker retirement fails to sync' => [0600, true];
+    }
+
     public function testSweepRemovesAnOrphanedTombstone(): void
     {
         // Mutation: limit the orphan sweep to markers with a valid nonce.
