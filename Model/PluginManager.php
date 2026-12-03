@@ -485,6 +485,12 @@ class PluginManager extends Base
         $recovery['status'] = 'blocked';
     }
 
+    public static function recoveryHasCleanupFailures(array $recovery): bool
+    {
+        return ($recovery['cleanup_failed'] ?? []) !== []
+            || array_any($recovery['journals'] ?? [], static fn (array $journal): bool => $journal['outcome'] === 'cleanup_pending');
+    }
+
     private static function recoveryMessages(array $recovery): array
     {
         $messages = [];

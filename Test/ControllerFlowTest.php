@@ -766,7 +766,7 @@ class ControllerFlowTest extends Base
 
         $this->assertSame('active', $manager->installedMap()['ShadcnTheme']['status']);
         $this->assertSame([], OperationJournal::pending($this->recoveryJournalDir()));
-        $this->assertContains('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes);
+        $this->assertSame(['success' => 'An interrupted ModMenu change was rolled back: ShadcnTheme.'], $this->flashes);
         // This request booted with the plugin set recovery just changed (a moved theme leaves its layout missing),
         // so it redirects and the next request renders the page and the flash.
         $this->assertSame([], $this->bodies);
@@ -789,7 +789,7 @@ class ControllerFlowTest extends Base
         $this->assertSame([], $this->bodies);
         $this->assertMatchesRegularExpression('/[?&]recovered=2(?:&|$)/', $this->redirects[0]);
         $this->assertSame('active', $manager->installedMap()['ShadcnTheme']['status']);
-        $this->assertStringContainsString('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes['failure']);
+        $this->assertStringContainsString('An interrupted ModMenu change was rolled back: ShadcnTheme.', $this->flashes['success'] ?? '');
         $this->assertFileExists($damaged . '.invalid.php');
     }
 
@@ -833,7 +833,7 @@ class ControllerFlowTest extends Base
             $controller->$action();
 
             $this->assertFileExists($dir . '/' . $id . '.invalid.php');
-            $this->assertStringContainsString('A damaged ModMenu journal was set aside: ' . $id, $this->flashes['failure']);
+            $this->assertStringContainsString('A damaged ModMenu journal was set aside: ' . $id, $this->flashes['success'] ?? '');
             $this->assertSame([], OperationJournal::pending($dir));
         } else {
             $before = OperationJournal::pending($dir);
@@ -954,7 +954,7 @@ class ControllerFlowTest extends Base
     {
         yield 'rollback and pending success' => ['rolled back', '', false];
         yield 'rollback and both pending flashes' => ['rolled back', 'Previous change failed.', true];
-        yield 'damaged journal and pending success' => ['damaged', '', true];
+        yield 'damaged journal and pending success' => ['damaged', '', false];
         yield 'failed rollback and both pending flashes' => ['blocked', 'Previous change failed.', true];
     }
 
@@ -1101,6 +1101,21 @@ class ControllerFlowTest extends Base
         }
     }
 
+    /** @dataProvider cleanupWarningOutcomes */
+    #[\PHPUnit\Framework\Attributes\DataProvider('cleanupWarningOutcomes')]
+    public function testShowRendersCleanupWarningsAsFailures(string $outcome): void
+    {
+        [$manager, , $notice] = $outcome === 'cleanup_pending' ? $this->cleanupPendingFixture() : $this->cleanupFailedFixture();
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'GET']);
+        $this->container['flash'] = new FlashMessage($this->container);
+
+        $this->controller($manager)->show();
+
+        $this->assertSame([], $this->redirects);
+        $this->assertCount(1, $this->bodies);
+        $this->assertMatchesRegularExpression('/<div class="alert alert-error[^"]*">[^<]*' . preg_quote($notice, '/') . '[^<]*<\/div>/', $this->bodies[0]);
+    }
+
     public function testCleanupPendingDoesNotBlockUnrelatedChanges(): void
     {
         [$manager, $journal, $notice] = $this->cleanupPendingFixture();
@@ -1109,7 +1124,7 @@ class ControllerFlowTest extends Base
         $this->controller($manager)->enable();
 
         $this->assertSame('active', $manager->installedMap()['Harbor']['status']);
-        $this->assertSame('Plugin enabled. ' . $notice, $this->flashes['success']);
+        $this->assertSame(['failure' => 'Plugin enabled. ' . $notice], $this->flashes);
         $this->assertFileExists($this->recoveryJournalDir() . '/' . $journal->id . '.php');
 
         $archive = $this->migrationFixtureRoot . '/theme.zip';
@@ -1144,15 +1159,17 @@ class ControllerFlowTest extends Base
 
     /** @dataProvider uploadRecoveryOutcomes */
     #[\PHPUnit\Framework\Attributes\DataProvider('uploadRecoveryOutcomes')]
-    public function testUploadHonorsRecoveryOutcome(bool $blocked): void
+    public function testUploadHonorsRecoveryOutcome(string $outcome): void
     {
+        $recoveryMethod = $outcome === 'cleanup_failed' ? 'recoverInterrupted' : 'activeSwap';
         $manager = $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
-            ->onlyMethods(['installFromFile', 'activeSwap'])->getMock();
-        if ($blocked) {
-            [, $notice] = $this->rollbackBlockedFixture($manager);
-        } else {
-            [, , $notice] = $this->cleanupPendingFixture($manager);
-        }
+            ->onlyMethods(['installFromFile', $recoveryMethod])->getMock();
+        $blocked = $outcome === 'rollback_blocked';
+        $notice = match ($outcome) {
+            'rollback_blocked' => $this->rollbackBlockedFixture($manager)[1],
+            'cleanup_pending' => $this->cleanupPendingFixture($manager)[2],
+            'cleanup_failed' => $this->cleanupFailedFixture($manager)[2],
+        };
         $manager->expects($blocked ? $this->never() : $this->once())->method('installFromFile')->with('unused')->willReturn('Alpha');
         $controller = $this->getMockBuilder(UploadController::class)->setConstructorArgs([$this->container])
             ->onlyMethods(['manager'])->getMock();
@@ -1173,13 +1190,19 @@ class ControllerFlowTest extends Base
             $_FILES = $files;
         }
 
-        $this->assertSame($blocked ? ['failure' => $notice] : ['success' => 'Plugin &quot;Alpha&quot; installed. ' . $notice], $this->flashes);
+        $this->assertSame(['failure' => $blocked ? $notice : 'Plugin &quot;Alpha&quot; installed. ' . $notice], $this->flashes);
     }
 
     public static function uploadRecoveryOutcomes(): iterable
     {
-        yield 'rollback blocked' => [true];
-        yield 'cleanup pending' => [false];
+        yield 'rollback blocked' => ['rollback_blocked'];
+        yield from self::cleanupWarningOutcomes();
+    }
+
+    public static function cleanupWarningOutcomes(): iterable
+    {
+        yield 'cleanup pending' => ['cleanup_pending'];
+        yield 'cleanup failed' => ['cleanup_failed'];
     }
 
     private function cleanupPendingFixture(?PluginManager $manager = null): array
@@ -1216,6 +1239,20 @@ class ControllerFlowTest extends Base
         [$id] = OperationJournal::pending($this->recoveryJournalDir());
         $notice = "ModMenu couldn't finish rolling back an interrupted change to ShadcnTheme (journal $id): Could not restore \"ShadcnTheme\": plugins/ShadcnTheme is in the way. Move it out of the way, then retry. Fix that, then open ModMenu's Installed page to retry.";
         return [$manager, htmlspecialchars($notice)];
+    }
+
+    private function cleanupFailedFixture(?PluginManager $manager = null): array
+    {
+        $manager ??= $this->getMockBuilder(PluginManager::class)->setConstructorArgs([$this->container])
+            ->onlyMethods(['recoverInterrupted'])->getMock();
+        $this->migrationFixture(harbor: ['version' => '1.0.0'], manager: $manager);
+        $path = $this->migrationFixtureRoot . '/disabled/Harbor';
+        $notice = t("ModMenu couldn't fully remove a leftover copy of %s. It is hidden and safe to delete: %s", 'Harbor', $path);
+        $manager->expects($this->once())->method('recoverInterrupted')->willReturnCallback(static function (?array &$recovery) use ($notice): array {
+            $recovery = ['status' => 'complete', 'journals' => [], 'folders' => [], 'changed' => false, 'cleanup_failed' => [$notice]];
+            return [$notice];
+        });
+        return [$manager, null, $notice];
     }
 
     public function testUploadRecoversAfterCsrfAndBeforeInstalling(): void

@@ -26,8 +26,7 @@ class UploadController extends BaseController
             $manager = $this->manager();
             $messages = $manager->recoverInterrupted($recovery);
             $blocked = ($recovery['status'] ?? 'complete') !== 'complete';
-            $recoveryFailed = $blocked
-                || array_any($recovery['journals'] ?? [], static fn (array $journal): bool => $journal['outcome'] === 'damaged');
+            $recoveryFailed = $blocked || PluginManager::recoveryHasCleanupFailures($recovery ?? []);
             $notice = '';
             if ($messages !== []) {
                 $success = $this->flash->getMessage('success');

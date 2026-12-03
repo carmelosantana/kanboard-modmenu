@@ -52,8 +52,7 @@ class ModMenuController extends BaseController
             $success = $this->flash->getMessage('success');
             $failure = $this->flash->getMessage('failure');
             $this->recoveryNotice = trim($success . ' ' . $failure . ' ' . implode(' ', $messages));
-            $this->recoveryFailed = $blocked || $failure !== ''
-                || array_any($recovery['journals'] ?? [], static fn (array $journal): bool => $journal['outcome'] === 'damaged');
+            $this->recoveryFailed = $blocked || $failure !== '' || PluginManager::recoveryHasCleanupFailures($recovery ?? []);
             $this->flashResult('', false);
         }
         return ! $beforeChange || ! $blocked;
