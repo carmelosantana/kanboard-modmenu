@@ -2,6 +2,7 @@
 
 namespace Kanboard\Plugin\ModMenu\Model;
 
+use Kanboard\Plugin\ModMenu\Exception\JournalDamaged;
 use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
 use Pimple\Container;
 
@@ -64,6 +65,7 @@ final class OperationJournal
             || ! @unlink($this->path())) {
             throw new ModMenuException(t('ModMenu could not close its operation journal.'));
         }
+        $this->syncDirectory();
     }
 
     /** @return list<string> */
@@ -95,7 +97,8 @@ final class OperationJournal
         }
 
         $path = $dir.'/'.$id.'.json';
-        if (SecureFile::inspect($path, false, self::damaged(...)) === null
+        $stat = SecureFile::inspect($path, false, self::damaged(...));
+        if ($stat === null || ($stat['mode'] & 07777) !== 0600
             || ($json = @file_get_contents($path)) === false) {
             throw new JournalDamaged();
         }
@@ -167,6 +170,15 @@ final class OperationJournal
             @unlink($temp);
             throw self::writeFailed();
         }
+        $this->syncDirectory();
+    }
+
+    private function syncDirectory(): void
+    {
+        if (function_exists('fsync') && ($handle = @fopen($this->dir, 'rb')) !== false) {
+            @fsync($handle);
+            @fclose($handle);
+        }
     }
 
     private function path(): string
@@ -176,13 +188,16 @@ final class OperationJournal
 
     private static function validLocks(mixed $locks): bool
     {
-        if (! is_array($locks) || ! array_is_list($locks)) {
+        if (! is_array($locks) || $locks === [] || ! array_is_list($locks)) {
             return false;
         }
+        $seen = [];
         foreach ($locks as $name) {
-            if (! is_string($name) || PluginName::key($name) === null) {
+            $key = is_string($name) ? PluginName::key($name) : null;
+            if ($key === null || isset($seen[$key])) {
                 return false;
             }
+            $seen[$key] = true;
         }
 
         return true;
@@ -238,13 +253,5 @@ final class OperationJournal
     private static function writeFailed(): ModMenuException
     {
         return new ModMenuException(t('ModMenu could not write its operation journal.'));
-    }
-}
-
-final class JournalDamaged extends ModMenuException
-{
-    public function __construct()
-    {
-        parent::__construct(t('ModMenu operation journal is damaged.'));
     }
 }

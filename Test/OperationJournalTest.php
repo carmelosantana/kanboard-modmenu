@@ -1,7 +1,7 @@
 <?php
 
+use Kanboard\Plugin\ModMenu\Exception\JournalDamaged;
 use Kanboard\Plugin\ModMenu\Exception\ModMenuException;
-use Kanboard\Plugin\ModMenu\Model\JournalDamaged;
 use Kanboard\Plugin\ModMenu\Model\OperationJournal;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -32,6 +32,12 @@ class OperationJournalTest extends TestCase
             rmdir($this->dir);
         }
         rmdir($this->root);
+    }
+
+    public function testJournalDamagedCanBeAutoloaded(): void
+    {
+        // Mutation: declare the exception in the journal model instead of its own file.
+        $this->assertInstanceOf(ModMenuException::class, new JournalDamaged());
     }
 
     public function testRecordsSurviveAReload(): void
@@ -98,13 +104,15 @@ class OperationJournalTest extends TestCase
 
     /** @dataProvider hostileRecords */
     #[DataProvider('hostileRecords')]
-    public function testLoadRejectsHostileRecords(string $id, string $json): void
+    public function testLoadRejectsHostileRecords(string $id, ?string $json, int $mode = 0600): void
     {
-        // Mutations: drop a schema, name, id or role check and its fixture loads.
+        // Mutations: drop a schema, name, lock, id, role or file mode check and its fixture loads.
         mkdir($this->dir, 0700);
-        $file = $this->dir.'/'.$id.'.json';
-        file_put_contents($file, $json);
-        chmod($file, 0600);
+        if ($json !== null) {
+            $file = $this->dir.'/'.$id.'.json';
+            file_put_contents($file, $json);
+            chmod($file, $mode);
+        }
 
         $this->expectException(JournalDamaged::class);
         OperationJournal::load($this->dir, $id);
@@ -113,6 +121,9 @@ class OperationJournalTest extends TestCase
     public static function hostileRecords(): iterable
     {
         $id = self::ID;
+        yield 'missing file' => [$id, null];
+        yield 'group and world readable file' => [$id, self::document($id, []), 0644];
+        yield 'owner read-only file' => [$id, self::document($id, []), 0400];
         yield 'bad JSON' => [$id, '{'];
         yield 'wrong schema version' => [$id, self::document($id, [], ['v' => 2])];
         yield 'string schema version' => [$id, self::document($id, [], ['v' => '1'])];
@@ -124,6 +135,10 @@ class OperationJournalTest extends TestCase
         yield 'object instead of lock list' => [$id, self::document($id, [], ['locks' => (object) ['0' => 'Legacy']])];
         yield 'absolute lock name' => [$id, self::document($id, [], ['locks' => ['/tmp/foreign']])];
         yield 'numeric lock name' => [$id, self::document($id, [], ['locks' => [123]])];
+        yield 'empty lock list' => [$id, self::document($id, [], ['locks' => []])];
+        yield 'empty lock name' => [$id, self::document($id, [], ['locks' => ['']])];
+        yield 'duplicate lock name' => [$id, self::document($id, [], ['locks' => ['Legacy', 'Legacy']])];
+        yield 'duplicate lock name with different case' => [$id, self::document($id, [], ['locks' => ['Legacy', 'legacy']])];
 
         $badSteps = [
             'unknown op' => ['op' => 'delete'],
@@ -180,6 +195,24 @@ class OperationJournalTest extends TestCase
             $this->assertSame(0600, fileperms($file) & 0777);
         } finally {
             umask($mask);
+        }
+    }
+
+    public function testCloseReportsAnUnlinkFailure(): void
+    {
+        // Mutation: ignore a failed unlink and report success.
+        $journal = OperationJournal::begin($this->dir, self::LOCKS);
+        [$id] = OperationJournal::pending($this->dir);
+        $path = $this->dir.'/'.$id.'.json';
+        unlink($path);
+        mkdir($path, 0700);
+
+        try {
+            $this->expectException(ModMenuException::class);
+            $this->expectExceptionMessage('ModMenu could not close its operation journal.');
+            $journal->close();
+        } finally {
+            rmdir($path);
         }
     }
 
