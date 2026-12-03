@@ -22,7 +22,7 @@ Recovery and rollback messages changed from 1.10.0:
 - `Couldn't fully roll back an interrupted ModMenu change. ModMenu will try again on the next change: %s`
 - `An interrupted ModMenu change finished. ModMenu will retry cleanup on the next visit or change: %s`
 - `ModMenu could not set aside a damaged operation journal: %s`
-- `Couldn't fully roll back the migration from %s to %s.` now includes the journal ID and directs administrators to Installed to retry.
+- `Couldn't fully roll back the migration from %s to %s.` was extended with the journal ID and a prompt to open Installed to retry.
 - `Couldn't install %s, and turning its requirements off again failed. ModMenu will try again on the next change: %s`
 - `Couldn't enable %s, and rolling back the change failed. ModMenu will try again on the next change: %s`
 - `The migration finished. ModMenu will retry cleanup on the next visit or change.`
