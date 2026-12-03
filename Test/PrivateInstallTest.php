@@ -997,7 +997,7 @@ class PrivateInstallTest extends Base
         $result = $this->fetch();
         $this->assertArrayNotHasKey('Secret', $result['plugins']);
         $this->manager->setCatalog($result['plugins'], new MutationGuard($this->container, $result));
-        $this->assertRefused('Private source unavailable', fn () => $this->manager->installFromUrl($publicUrl, 'Secret'));
+        $this->assertRefused("Secret isn't listed in the directory, so its download can't be verified. Nothing was installed.", fn () => $this->manager->installFromUrl($publicUrl, 'Secret'));
         $this->assertSame([], $this->manager->updatesAvailable($result['plugins']));
         $this->assertSame(
             ['updated' => [], 'failed' => ['Secret' => 'Private source unavailable']],

@@ -694,8 +694,8 @@ class PluginManager extends Base
     }
 
     /**
-     * Download and install a plugin archive. The archive's folder must match
-     * $expectedName when given. A catalog entry also requires a matching
+     * Download and install a plugin archive. When given, $expectedName must
+     * match the archive's folder and have a catalog entry with a matching
      * SHA-256 checksum.
      */
     public function installFromUrl(string $url, ?string $expectedName = null, bool $installDisabled = false): string
@@ -738,17 +738,22 @@ class PluginManager extends Base
         $entry = $expectedName === null ? null : $this->catalogEntry($expectedName);
         if ($expectedName !== null) {
             $this->assertListedAs($expectedName);
+            if ($entry === null) {
+                throw new ModMenuException(e(
+                    "%s isn't listed in the directory, so its download can't be verified. Nothing was installed.",
+                    htmlspecialchars($expectedName)
+                ));
+            }
         }
         $private = self::privateSourceOf($entry) !== null;
-        $sha256 = null;
+        $sha256 = $entry['sha256'] ?? null;
         if ($entry !== null) {
-            if (! array_key_exists('sha256', $entry)) {
+            if ($sha256 === null || $sha256 === '') {
                 throw new ModMenuException(e(
                     "The directory lists no checksum for %s, so the download can't be verified. Nothing was installed.",
                     htmlspecialchars($expectedName)
                 ));
             }
-            $sha256 = $entry['sha256'];
             if (! is_string($sha256) || preg_match('/\A[0-9a-f]{64}\z/i', $sha256) !== 1) {
                 throw new ModMenuException(t('The directory lists an invalid checksum for this plugin. Nothing was installed.'));
             }

@@ -2121,7 +2121,9 @@ class PluginManagerTest extends Base
     public function testFooAndfooShareOneLock(): void
     {
         $url = 'https://x/foo.zip';
-        $this->stubDownloads([$url => $this->makeZip('foo', '1.0.0')]);
+        $zip = $this->makeZip('foo', '1.0.0');
+        $this->stubDownloads([$url => $zip]);
+        $this->manager->setCatalog(['foo' => ['download' => $url, 'sha256' => hash_file('sha256', $zip)]]);
         $holder = (new PluginManager($this->container))->setDirectories($this->active, $this->disabled);
         $refused = null;
 
@@ -2237,7 +2239,9 @@ class PluginManagerTest extends Base
     public function testDisabledInstallRefusesToProceedWhilePluginLockIsHeld()
     {
         $url = 'https://x/harbor.zip';
-        $this->stubDownloads([$url => $this->makeZip('Harbor', '2.0.0')]);
+        $zip = $this->makeZip('Harbor', '2.0.0');
+        $this->stubDownloads([$url => $zip]);
+        $this->manager->setCatalog(['Harbor' => ['download' => $url, 'sha256' => hash_file('sha256', $zip)]]);
         $lock = $this->openInstallLock();
 
         try {
@@ -2304,7 +2308,9 @@ class PluginManagerTest extends Base
     {
         $this->seedPlugin($this->active, 'Harbor', '1.0.0');
         $url = 'https://x/harbor.zip';
-        $this->stubDownloads([$url => $this->makeZip('Harbor', '2.0.0')]);
+        $zip = $this->makeZip('Harbor', '2.0.0');
+        $this->stubDownloads([$url => $zip]);
+        $this->manager->setCatalog(['Harbor' => ['download' => $url, 'sha256' => hash_file('sha256', $zip)]]);
 
         try {
             $this->manager->installFromUrl($url, 'Harbor', true);
@@ -2346,6 +2352,7 @@ class PluginManagerTest extends Base
             }
         };
         $manager->setDirectories($this->active, $this->disabled)->setArchiveDownloader($downloader);
+        $manager->setCatalog(['Harbor' => ['download' => $url, 'sha256' => hash_file('sha256', $zip)]]);
 
         try {
             $manager->installFromUrl($url, 'Harbor', $installDisabled);
@@ -2372,12 +2379,15 @@ class PluginManagerTest extends Base
     public function testInstallFromUrlRefusesArchiveForAnotherPlugin()
     {
         $this->seedNamespaced('Beta', '1.0.0');
-        $this->stubDownloads(['https://x/alpha.zip' => $this->makeZip('Beta', '9.0.0')]);
+        $url = 'https://x/alpha.zip';
+        $zip = $this->makeZip('Beta', '9.0.0');
+        $this->stubDownloads([$url => $zip]);
+        $this->manager->setCatalog(['Alpha' => ['download' => $url, 'sha256' => hash_file('sha256', $zip)]]);
         try {
-            $this->manager->installFromUrl('https://x/alpha.zip', 'Alpha');
+            $this->manager->installFromUrl($url, 'Alpha');
             $this->fail('expected ModMenuException');
         } catch (ModMenuException $e) {
-            $this->assertStringContainsString('Alpha', $e->getMessage());
+            $this->assertSame('The archive for &quot;Alpha&quot; contains &quot;Beta&quot;. Nothing was installed.', $e->getMessage());
         }
         $this->assertStringContainsString('1.0.0', file_get_contents("{$this->active}/Beta/plugin.json"));
         $this->assertDirectoryDoesNotExist("{$this->active}/Alpha");
@@ -2394,16 +2404,57 @@ class PluginManagerTest extends Base
         $downloader = $this->createMock(ArchiveDownloader::class);
         $downloader->expects($this->once())->method('download')->with($url)->willReturn($path);
         $this->manager->setArchiveDownloader($downloader);
+        $this->manager->setCatalog(['Alpha' => ['download' => $url, 'sha256' => hash_file('sha256', $path)]]);
 
         $this->assertSame('Alpha', $this->manager->installFromUrl($url, 'Alpha'));
         $this->assertFileDoesNotExist($path);
     }
 
-    /** @dataProvider directoryChecksumActions */
-    public function testDirectoryEntryWithoutChecksumIsRefused(string $action, bool $installed): void
+    /** @dataProvider namedInstallPaths */
+    public function testNamedInstallWithoutDirectoryEntryIsRefused(bool $dependency): void
     {
         $url = 'https://x/alpha.zip';
-        $catalog = ['Alpha' => ['download' => $url, 'version' => '2.0.0']];
+        $zip = $this->makeZip('Alpha', '2.0.0');
+        $downloads = [];
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $downloader->method('download')->willReturnCallback(function (string $url) use ($zip, &$downloads): string {
+            $downloads[] = $url;
+            return $zip;
+        });
+        $this->manager->setArchiveDownloader($downloader);
+        $this->seedPlugin($this->disabled, 'Target', '1.0.0');
+        $before = $this->manager->installedMap();
+
+        try {
+            if ($dependency) {
+                $this->manager->resolveAndActivate('Target', 'enable', '', [
+                    ['plugin' => 'Alpha', 'action' => 'install', 'download' => $url],
+                ]);
+            } else {
+                $this->manager->installFromUrl($url, 'Alpha');
+            }
+            $this->fail('Expected an unlisted plugin to be refused.');
+        } catch (ModMenuException $e) {
+            $this->assertSame("Alpha isn't listed in the directory, so its download can't be verified. Nothing was installed.", $e->getMessage());
+        }
+
+        $this->assertSame([], $downloads);
+        $this->assertSame($before, $this->manager->installedMap());
+    }
+
+    public static function namedInstallPaths(): array
+    {
+        return [
+            'named install from URL' => [false],
+            'dependency plan install' => [true],
+        ];
+    }
+
+    /** @dataProvider directoryChecksumActions */
+    public function testDirectoryEntryWithoutChecksumIsRefused(string $action, bool $installed, array $checksum = []): void
+    {
+        $url = 'https://x/alpha.zip';
+        $catalog = ['Alpha' => ['download' => $url, 'version' => '2.0.0'] + $checksum];
         $zip = $this->makeZip('Alpha', '2.0.0');
         $downloads = [];
         $downloader = $this->createMock(ArchiveDownloader::class);
@@ -2439,6 +2490,8 @@ class PluginManagerTest extends Base
             'update' => ['updateAll', true],
             'bulk install' => ['applySelected', false],
             'bulk update' => ['applySelected', true],
+            'null checksum' => ['install', false, ['sha256' => null]],
+            'empty checksum' => ['install', false, ['sha256' => '']],
         ];
     }
 
@@ -2500,11 +2553,9 @@ class PluginManagerTest extends Base
     public static function malformedCatalogChecksums(): array
     {
         return [
-            'empty' => [''],
             'trailing newline' => [str_repeat('a', 64) . "\n"],
             'nonhex' => [str_repeat('g', 64)],
             'array' => [[]],
-            'explicit null' => [null],
         ];
     }
 
@@ -2583,6 +2634,8 @@ class PluginManagerTest extends Base
         $downloader->expects($this->once())->method('download')->with($url)
             ->willThrowException(new ModMenuException('The plugin archive is larger than 50 MB.'));
         $this->manager->setArchiveDownloader($downloader);
+        $zip = $this->makeZip('Alpha', '1.0.0');
+        $this->manager->setCatalog(['Alpha' => ['download' => $url, 'sha256' => hash_file('sha256', $zip)]]);
 
         try {
             $this->manager->installFromUrl($url, 'Alpha');
@@ -2611,14 +2664,17 @@ class PluginManagerTest extends Base
     public function testResolveAndActivatePassesExpectedNames()
     {
         $this->seedNamespaced('Beta', '1.0.0');
-        $this->stubDownloads(['https://x/dep.zip' => $this->makeZip('Beta', '9.0.0')]);
+        $url = 'https://x/dep.zip';
+        $zip = $this->makeZip('Beta', '9.0.0');
+        $this->stubDownloads([$url => $zip]);
+        $this->manager->setCatalog(['Dep' => ['download' => $url, 'sha256' => hash_file('sha256', $zip)]]);
         try {
             $this->manager->resolveAndActivate('Target', 'install', 'https://x/t.zip', [
-                ['plugin' => 'Dep', 'action' => 'install', 'download' => 'https://x/dep.zip'],
+                ['plugin' => 'Dep', 'action' => 'install', 'download' => $url],
             ]);
             $this->fail('expected ModMenuException');
         } catch (ModMenuException $e) {
-            $this->assertStringContainsString('Dep', $e->getMessage());
+            $this->assertStringContainsString('The archive for &quot;Dep&quot; contains &quot;Beta&quot;. Nothing was installed.', $e->getMessage());
         }
         $this->assertStringContainsString('1.0.0', file_get_contents("{$this->active}/Beta/plugin.json"));
     }
