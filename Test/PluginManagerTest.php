@@ -2124,6 +2124,82 @@ class PluginManagerTest extends Base
         $this->assertSame([], OperationJournal::pending($dir));
     }
 
+    /** @dataProvider activationPaths */
+    public function testInstallRecordsDependencySwapBeforeRenaming(bool $withConflict): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $manager = new MigrationTestPluginManager($this->container);
+        $this->manager = $manager->setDirectories($this->active, $this->disabled);
+        [$url, $plan] = $this->installWithRequirements();
+        $this->seedNamespaced('Alpha', '1.0.0');
+        $plan[0]['action'] = 'update';
+        $recorded = [];
+        $manager->onJournalRecorded = function (array $step) use ($dir, &$recorded): void {
+            if ($step['op'] === 'repair_swap') {
+                $journal = OperationJournal::load($dir, OperationJournal::pending($dir)[0]);
+                $recorded[] = [$journal->steps()[array_key_last($journal->steps())], $this->manager->installedMap()['Alpha']['version']];
+            }
+        };
+
+        try {
+            if ($withConflict) {
+                $this->seedNamespaced('Rival', '1.0.0');
+                $manager->resolveConflictsAndActivate('Target', 'install', $url, $plan, ['Rival']);
+            } else {
+                $manager->resolveAndActivate('Target', 'install', $url, $plan);
+            }
+            $this->fail('Expected the target download to fail.');
+        } catch (ModMenuException $e) {
+            $this->assertStringContainsString('Unable to download the plugin archive.', $e->getMessage());
+        }
+
+        $this->assertSame([[['op' => 'repair_swap', 'name' => 'Alpha'], '1.0.0']], $recorded);
+        $this->assertSame('2.0.0', $manager->installedMap()['Alpha']['version']);
+        $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    public static function activationPaths(): iterable
+    {
+        yield 'dependency resolution' => [false];
+        yield 'conflict resolution' => [true];
+    }
+
+    /** @dataProvider interruptedDependencySwaps */
+    public function testInterruptedDependencyUpdateRecovery(?string $published, string $expected, bool $keepPrevious): void
+    {
+        $dir = $this->recoveryJournalDir();
+        $previous = $this->active . '/.modmenu-previous-Alpha';
+        $this->seedNamespaced('Alpha', '1.0.0');
+        rename($this->active . '/Alpha', $previous);
+        if ($published !== null) {
+            $this->seedNamespaced('Alpha', $published);
+        }
+
+        OperationJournal::begin($dir, ['Target', 'Alpha'])->record(['op' => 'repair_swap', 'name' => 'Alpha']);
+        $path = $dir . '/' . OperationJournal::pending($dir)[0] . '.json';
+        $snapshot = file_get_contents($path);
+
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            if ($attempt === 1) {
+                // Replay the same undo after the folder changes have already been applied.
+                file_put_contents($path, $snapshot);
+                chmod($path, 0600);
+            }
+            $this->assertSame(['An interrupted ModMenu change was rolled back: Target, Alpha.'], $this->manager->recoverInterrupted());
+            $this->assertSame($expected, $this->manager->installedMap()['Alpha']['version']);
+            $this->assertSame($keepPrevious, is_dir($previous));
+            $this->assertSame([], OperationJournal::pending($dir));
+        }
+    }
+
+    public static function interruptedDependencySwaps(): iterable
+    {
+        yield 'between renames' => [null, '1.0.0', false];
+        yield 'after publishing a newer copy' => ['2.0.0', '2.0.0', false];
+        yield 'after publishing the same version' => ['1.0.0', '1.0.0', true];
+        yield 'after publishing an older version' => ['0.9.0', '0.9.0', true];
+    }
+
     public function testFailedInstallContinuesRollbackWhenAnUndoFails(): void
     {
         $dir = $this->recoveryJournalDir();

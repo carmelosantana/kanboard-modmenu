@@ -682,6 +682,9 @@ class PluginManager extends Base
             case 'restore_previous':
                 $this->rollbackMigrationUpdate($step['name'], $step['parked']);
                 return;
+            case 'repair_swap':
+                $this->repairDependencySwap($step['name']);
+                return;
             case 'move':
                 $this->undoMove($step, $dirs[$step['from']], $dirs[$step['to']]);
                 return;
@@ -837,8 +840,13 @@ class PluginManager extends Base
         return $this->downloadAndInstall($url, $expectedName, $installDisabled);
     }
 
-    private function downloadAndInstall(string $url, ?string $expectedName, bool $installDisabled, ?OperationJournal $journal = null): string
-    {
+    private function downloadAndInstall(
+        string $url,
+        ?string $expectedName,
+        bool $installDisabled,
+        ?OperationJournal $journal = null,
+        bool $keepUpdatedCopy = false
+    ): string {
         $this->guard()->assertCanStart();
         $doc = $this->privateState()->read();
         [$entry, $private, $sha256, $source] = $this->installPreflight($expectedName, $doc);
@@ -860,7 +868,7 @@ class PluginManager extends Base
                     throw new ModMenuException(t('The downloaded archive does not match the checksum in the directory. Nothing was installed.'));
                 }
             }
-            return $this->installArchive($tmp, $expectedName, $installDisabled, $journal, $entry);
+            return $this->installArchive($tmp, $expectedName, $installDisabled, $journal, $entry, $keepUpdatedCopy);
         } finally {
             @unlink($tmp);
         }
@@ -1023,8 +1031,14 @@ class PluginManager extends Base
      * install. ModMenu itself must be newer than the installed copy, and keeps
      * its previous copy until the new version has loaded (Plugin::initialize).
      */
-    private function installArchive(string $zipPath, ?string $expectedName = null, bool $installDisabled = false, ?OperationJournal $journal = null, ?array $entry = null): string
-    {
+    private function installArchive(
+        string $zipPath,
+        ?string $expectedName = null,
+        bool $installDisabled = false,
+        ?OperationJournal $journal = null,
+        ?array $entry = null,
+        bool $keepUpdatedCopy = false
+    ): string {
         $archive = new PluginArchive($this->container);
         $name = $archive->inspect($zipPath);
 
@@ -1036,7 +1050,7 @@ class PluginManager extends Base
 
         $lock = $this->acquirePluginLock($name);
         try {
-            $this->guard()->underCatalog(function (array $doc) use ($archive, $zipPath, $name, $installDisabled, $journal, $entry): void {
+            $this->guard()->underCatalog(function (array $doc) use ($archive, $zipPath, $name, $installDisabled, $journal, $entry, $keepUpdatedCopy): void {
                 $this->assertSourceAllowed($name, $entry, $doc);
                 $this->assertInstallDestinations($name, $installDisabled);
                 $destination = $this->activeDir();
@@ -1050,7 +1064,8 @@ class PluginManager extends Base
 
                 $swap = new PluginSwap($destination);
                 $previous = $swap->previousDir($name);
-                if ($journal !== null && (file_exists($previous) || is_link($previous))) {
+                $keepPrevious = $journal !== null && ! $keepUpdatedCopy;
+                if ($keepPrevious && (file_exists($previous) || is_link($previous))) {
                     throw new ModMenuException(t('The previous copy of "%s" is still pending. Finish that update first.', $name));
                 }
                 $staging = $swap->createStaging();
@@ -1074,13 +1089,15 @@ class PluginManager extends Base
                             throw new ModMenuException(t('Could not move the new %s into place.', $name));
                         }
                     } else {
-                        if ($journal !== null) {
+                        if ($journal !== null && $keepUpdatedCopy) {
+                            $this->recordStep($journal, ['op' => 'repair_swap', 'name' => $name]);
+                        } elseif ($journal !== null) {
                             $this->recordStep($journal, ['op' => 'restore_previous', 'name' => $name, 'parked' => bin2hex(random_bytes(8))]);
                             if (! $isSelf) {
                                 $this->recordStep($journal, ['op' => 'finalize', 'name' => $name, 'version' => $version]);
                             }
                         }
-                        $swap->swap($staged, $name, $isSelf || $journal !== null);
+                        $swap->swap($staged, $name, $isSelf || $keepPrevious);
                     }
                 } finally {
                     PluginSwap::removeTree($staging);
@@ -1114,6 +1131,34 @@ class PluginManager extends Base
      */
     protected function beforeCommit(string $name): void
     {
+    }
+
+    private function repairDependencySwap(string $name): void
+    {
+        $active = $this->activeDir();
+        $swap = new PluginSwap($active);
+        $previous = $swap->previousDir($name);
+        if (@lstat($previous) === false) {
+            return;
+        }
+
+        $target = $active . '/' . $name;
+        if (@lstat($target) === false) {
+            if (! is_dir($previous) || ! $this->renameDir($previous, $target)) {
+                throw new ModMenuException(t('Could not restore the previous version of %s.', $name));
+            }
+            PluginSwap::invalidateOpcache($target);
+            return;
+        }
+
+        // A worker can stop after publishing the copy and before invalidating it.
+        PluginSwap::invalidateOpcache($target);
+        $version = PluginSwap::readVersion($target) ?? '';
+        $previousVersion = PluginSwap::readVersion($previous) ?? '';
+        if ($version !== '' && $previousVersion !== '' && version_compare($version, $previousVersion, '>')
+            && ! $swap->finalize($name, $version)) {
+            throw new ModMenuException(t('Could not discard the previous version of %s.', $name));
+        }
     }
 
     private function rollbackMigrationUpdate(string $name, string $suffix): void
@@ -2202,10 +2247,10 @@ class PluginManager extends Base
                             throw new ModMenuException(t('The dependency plan changed; try again.'));
                         }
                     }
-                    if ($journal === null || $keepInstalled) {
+                    if ($journal === null || ($keepInstalled && PluginName::same($name, self::SELF))) {
                         $this->installFromUrl((string) $step['download'], $name);
                     } else {
-                        $this->downloadAndInstall((string) $step['download'], $name, false, $journal);
+                        $this->downloadAndInstall((string) $step['download'], $name, false, $journal, keepUpdatedCopy: $keepInstalled);
                     }
                     break;
             }
