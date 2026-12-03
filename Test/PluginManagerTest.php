@@ -711,7 +711,7 @@ class PluginManagerTest extends Base
 
     private function dotDirs(string $prefix): array
     {
-        return array_values(array_filter(scandir($this->active), static fn ($f) => str_starts_with($f, $prefix)));
+        return array_values(array_filter($this->activeEntriesWithoutJournalState(), static fn ($f) => str_starts_with($f, $prefix)));
     }
 
     public function testNewerModMenuZipInstallsAndKeepsPreviousCopy()
@@ -752,7 +752,7 @@ class PluginManagerTest extends Base
         $this->assertSame([], $this->dotDirs('.modmenu-'));
     }
 
-    public function testFreshInstallOfNormalPluginLeavesNoDotDirs()
+    public function testFreshInstallOfNormalPluginLeavesNoSwapDirectories()
     {
         $this->assertSame('Alpha', $this->manager->installFromFile($this->makeZip('Alpha', '1.0.0')));
         $this->assertFileExists("{$this->active}/Alpha/Plugin.php");
@@ -1198,8 +1198,9 @@ class PluginManagerTest extends Base
     {
         $dir = $this->journalInterruptedMove();
         $before = OperationJournal::pending($dir);
-        $lock = fopen($dir . '/.recover.lock', 'x');
-        chmod($dir . '/.recover.lock', 0600);
+        $path = dirname($dir) . '/recover.lock';
+        $lock = fopen($path, 'x');
+        chmod($path, 0600);
         try {
             $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
             $this->assertSame([], $this->manager->recoverInterrupted($recovery));
@@ -1210,6 +1211,21 @@ class PluginManagerTest extends Base
             fclose($lock);
         }
         $this->assertSame(['An interrupted ModMenu change was rolled back: Alpha, Beta.'], $this->manager->recoverInterrupted());
+    }
+
+    public function testRecoveryLockLivesInStateFolder(): void
+    {
+        mkdir($this->recoveryJournalDir(), 0700, true);
+        $path = $this->active . '/.modmenu-state/recover.lock';
+        $lock = fopen($path, 'x');
+        chmod($path, 0600);
+        try {
+            $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
+            $this->assertSame([], $this->manager->recoverInterrupted($recovery));
+            $this->assertSame(['status' => 'busy', 'plugins' => [], 'changed' => false], $recovery);
+        } finally {
+            fclose($lock);
+        }
     }
 
     /** @dataProvider failedUndoCases */
@@ -1347,7 +1363,7 @@ class PluginManagerTest extends Base
 
     /** @dataProvider unusableJournalKeyPaths */
     #[\PHPUnit\Framework\Attributes\DataProvider('unusableJournalKeyPaths')]
-    public function testActivationStopsWhenJournalKeyCannotBeCreated(string $path): void
+    public function testActivationStopsWhenJournalKeyCannotBeCreated(string $path, string $message): void
     {
         $dir = $this->recoveryJournalDir();
         $this->container['modMenuJournalKeyFile'] = $keyFile = $this->root . '/' . $path;
@@ -1356,7 +1372,7 @@ class PluginManagerTest extends Base
             $this->manager->resolveAndActivate('Alpha', 'enable', '', []);
             $this->fail('Expected an unusable key path to stop activation.');
         } catch (ModMenuException $e) {
-            $this->assertSame('ModMenu could not create its journal key in the plugins folder.', $e->getMessage());
+            $this->assertSame($message, $e->getMessage());
         }
         $this->assertSame('disabled', $this->manager->installedMap()['Alpha']['status']);
         $this->assertSame([], OperationJournal::pending($dir));
@@ -1366,8 +1382,8 @@ class PluginManagerTest extends Base
 
     public static function unusableJournalKeyPaths(): iterable
     {
-        yield 'missing directory' => ['absent/key.php'];
-        yield 'non-PHP override' => ['custom.key'];
+        yield 'missing directory' => ['absent/key.php', 'Could not lock &quot;Alpha&quot; for installation.'];
+        yield 'non-PHP override' => ['custom.key', 'ModMenu could not create its journal key in the plugins folder.'];
     }
 
     public function testJournalNeverTouchesDataDir(): void
@@ -2673,10 +2689,86 @@ class PluginManagerTest extends Base
 
     // ── concurrent installs ───────────────────────────────────────────────
 
+    private function pluginLockPath(string $name): string
+    {
+        return $this->active . '/.modmenu-state/locks/' . hash('sha256', strtolower($name)) . '.lock';
+    }
+
+    public function testPluginLockLivesInStateFolder(): void
+    {
+        $path = $this->pluginLockPath('Alpha');
+        $this->manager->withPluginLocks(['Alpha'], function () use ($path): void {
+            $this->assertFileExists($path);
+            $this->assertSame(0600, fileperms($path) & 0777);
+            $this->assertSame(0700, fileperms(dirname($path)) & 0777);
+        });
+    }
+
+    public function testLockIgnoresDataDirLockFiles(): void
+    {
+        $legacyLock = $this->root . '/.modmenu-install-' . hash('sha256', 'alpha') . '.lock';
+        touch($legacyLock);
+        $second = (new PluginManager($this->container))->setDirectories($this->active, $this->disabled);
+
+        $this->manager->withPluginLocks(['Alpha'], function () use ($legacyLock, $second): void {
+            $this->assertTrue(unlink($legacyLock));
+            $this->assertTrue(touch($legacyLock));
+            $this->expectException(ModMenuException::class);
+            $this->expectExceptionCode(2);
+            $second->withPluginLocks(['Alpha'], fn () => null);
+        });
+    }
+
+    /** @dataProvider unsafePluginLockFiles */
+    #[\PHPUnit\Framework\Attributes\DataProvider('unsafePluginLockFiles')]
+    public function testUnsafeLockFileIsRefused(string $type): void
+    {
+        $this->seedPlugin($this->active, 'Alpha', '1.0.0');
+        $plugin = $this->active . '/Alpha';
+        $before = $this->manager->installedMap();
+        $contents = file_get_contents($plugin . '/Plugin.php');
+        $path = $this->pluginLockPath('Alpha');
+        mkdir(dirname($path), 0700, true);
+        if ($type === 'symlink') {
+            $target = $this->root . '/lock-target';
+            touch($target);
+            chmod($target, 0600);
+            symlink($target, $path);
+        } elseif ($type === 'directory') {
+            mkdir($path, 0700);
+        } else {
+            touch($path);
+            chmod($path, 0644);
+        }
+
+        try {
+            $this->manager->disable('Alpha');
+            $this->fail('Expected the unsafe lock file to be refused.');
+        } catch (ModMenuException $e) {
+            $this->assertSame('Could not lock &quot;Alpha&quot; for installation.', $e->getMessage());
+        }
+        $this->assertSame($before, $this->manager->installedMap());
+        $this->assertSame($contents, file_get_contents($plugin . '/Plugin.php'));
+        $this->assertDirectoryDoesNotExist($this->disabled . '/Alpha');
+    }
+
+    public static function unsafePluginLockFiles(): iterable
+    {
+        yield 'symlink' => ['symlink'];
+        yield 'directory' => ['directory'];
+        yield 'mode 0644' => ['mode 0644'];
+    }
+
     private function openInstallLock(string $name = 'Harbor')
     {
-        $lock = fopen($this->root . '/.modmenu-install-' . hash('sha256', strtolower($name)) . '.lock', 'c');
+        $path = $this->pluginLockPath($name);
+        $dir = dirname($path);
+        if (! is_dir($dir)) {
+            mkdir($dir, 0700, true);
+        }
+        $lock = fopen($path, 'c');
         $this->assertIsResource($lock);
+        chmod($path, 0600);
         return $lock;
     }
 

@@ -404,11 +404,12 @@ class PluginManager extends Base
         $messages = [];
         $pending = [];
         $keyFile = $this->journalKeyFile();
+        $stateDir = OperationJournal::stateDir($keyFile);
         $dir = OperationJournal::journalDir($keyFile);
         $damaged = static fn () => new JournalDamaged();
         $lockFailed = static fn () => new ModMenuException(t('ModMenu could not lock its operation journal for recovery.'));
         try {
-            if (SecureFile::inspect(OperationJournal::stateDir($keyFile), true, $damaged) === null
+            if (SecureFile::inspect($stateDir, true, $damaged) === null
                 || SecureFile::inspect($dir, true, $damaged) === null) {
                 return [];
             }
@@ -416,7 +417,7 @@ class PluginManager extends Base
             if ($pending !== []) {
                 $this->assertRecoveryDisabledDirectory();
             }
-            $lock = SecureFile::openLockFile($dir . '/.recover.lock', $damaged, $lockFailed);
+            $lock = SecureFile::openLockFile($stateDir . '/recover.lock', $damaged, $lockFailed);
             try {
                 if (! @flock($lock, LOCK_EX | LOCK_NB, $wouldBlock)) {
                     if ($wouldBlock) {
@@ -1316,20 +1317,18 @@ class PluginManager extends Base
         if (isset($this->heldLocks[$key])) {
             return null;
         }
-        // Keep the file in the data directory so overlapping requests always
-        // lock the same inode, even after a previous install closes its handle.
-        $lockPath = dirname($this->disabledDir()) . '/.modmenu-install-' . hash('sha256', $key) . '.lock';
-        $lock = @fopen($lockPath, 'c');
-        if ($lock === false) {
-            throw new ModMenuException(t('Could not lock "%s" for installation.', $name));
-        }
+        $lockFailed = static fn () => new ModMenuException(t('Could not lock "%s" for installation.', $name));
+        $lockDir = OperationJournal::lockDir($this->journalKeyFile());
+        SecureFile::ensureDir(dirname($lockDir), $lockFailed, $lockFailed);
+        SecureFile::ensureDir($lockDir, $lockFailed, $lockFailed);
+        $lock = SecureFile::openLockFile($lockDir . '/' . hash('sha256', $key) . '.lock', $lockFailed, $lockFailed);
 
         if (! @flock($lock, LOCK_EX | LOCK_NB, $wouldBlock)) {
             fclose($lock);
             if ($wouldBlock) {
                 throw new ModMenuException(t('%s is busy with another ModMenu action. Try again in a moment.', $name), self::PLUGIN_LOCK_BUSY);
             }
-            throw new ModMenuException(t('Could not lock "%s" for installation.', $name));
+            throw $lockFailed();
         }
 
         return $lock;

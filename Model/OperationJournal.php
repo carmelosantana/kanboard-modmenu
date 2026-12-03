@@ -40,6 +40,11 @@ final class OperationJournal
         return self::stateDir($keyFile).'/journal';
     }
 
+    public static function lockDir(string $keyFile): string
+    {
+        return self::stateDir($keyFile).'/locks';
+    }
+
     public static function begin(string $dir, array $lockNames, string $keyFile): self
     {
         if (! self::validLocks($lockNames)) {
