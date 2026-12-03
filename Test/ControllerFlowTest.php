@@ -71,10 +71,13 @@ class ControllerFlowTest extends Base
     private $redirects;
     private $bodies;
     private $json = [];
+    private string $privateStateDir;
 
     public function setUp(): void
     {
         parent::setUp();
+        $this->privateStateDir = sys_get_temp_dir() . '/modmenu-flow-state-' . bin2hex(random_bytes(8));
+        $this->container['modMenuPrivateStateDir'] = $this->privateStateDir;
         $this->flashes = [];
         $this->redirects = [];
         $this->bodies = [];
@@ -221,6 +224,7 @@ class ControllerFlowTest extends Base
 
     public function tearDown(): void
     {
+        PluginSwap::removeTree($this->privateStateDir);
         if ($this->migrationFixtureRoot !== null) {
             \Kanboard\Plugin\ModMenu\Model\PluginSwap::removeTree($this->migrationFixtureRoot);
         }

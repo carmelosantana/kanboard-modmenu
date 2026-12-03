@@ -71,6 +71,8 @@ class PluginManagerTest extends Base
         $this->disabled = $this->root . '/disabled';
         mkdir($this->active, 0777, true);
         mkdir($this->disabled, 0777, true);
+        $this->container['modMenuPrivateStateDir'] = $this->root . '/state';
+        $this->assertStringStartsWith($this->root . '/', PrivateState::defaultDir($this->container));
         $this->manager = (new PluginManager($this->container))->setDirectories($this->active, $this->disabled);
     }
 
@@ -1227,7 +1229,7 @@ class PluginManagerTest extends Base
     public function testUnsafeJournalFolderNamesItsPath(string $role, bool $symlink): void
     {
         [$path, $relative] = match ($role) {
-            'legacy' => [$this->legacyJournalDir(), 'modmenu/journal'],
+            'legacy' => [$this->legacyJournalDir(), 'state/journal'],
             'state' => [dirname($this->recoveryJournalDir()), '.modmenu-state'],
             'journal' => [$this->recoveryJournalDir(), '.modmenu-state/journal'],
         };
@@ -1369,8 +1371,7 @@ class PluginManagerTest extends Base
 
     private function legacyJournalDir(): string
     {
-        $this->container['modMenuPrivateStateDir'] = $this->root . '/data/modmenu';
-        mkdir($this->container['modMenuPrivateStateDir'], 0700, true);
+        mkdir(PrivateState::defaultDir($this->container), 0700);
         return OperationJournalV3::defaultDir($this->container);
     }
 
@@ -2006,7 +2007,7 @@ class PluginManagerTest extends Base
 
     public function testJournalNeverTouchesDataDir(): void
     {
-        $this->container['modMenuPrivateStateDir'] = $dataDir = $this->root . '/state';
+        $dataDir = PrivateState::defaultDir($this->container);
         mkdir($dataDir, 0700);
         $dir = $this->recoveryJournalDir();
         $key = $this->journalKeyFile();
@@ -2128,13 +2129,18 @@ class PluginManagerTest extends Base
             'disabled' => $dir,
         };
         $before = scandir($journalDir);
+        $relative = $role === 'journal' ? '.modmenu-state/journal' : basename($path);
+        $message = "ModMenu couldn't use the recovery path $relative. Check that it is owned by the web server user and has private permissions, then reload.";
+        if ($role === 'disabled') {
+            [$id] = OperationJournal::pending($dir);
+            $message = "ModMenu couldn't finish rolling back an interrupted change to Alpha, Beta (journal $id): $message Fix that, then open ModMenu's Installed page to retry.";
+        }
 
         try {
             $messages = $this->manager->recoverInterrupted($recovery);
 
             $this->assertSame('blocked', $recovery['status']);
-            $relative = $role === 'journal' ? '.modmenu-state/journal' : basename($path);
-            $this->assertStringContainsString('recovery path ' . $relative, implode(' ', $messages));
+            $this->assertSame([htmlspecialchars($message)], $messages);
             $this->assertSame($before, scandir($journalDir));
             $this->assertDirectoryExists(($role === 'disabled' ? $original : $this->disabled) . '/Alpha');
             $this->assertDirectoryDoesNotExist($this->active . '/Alpha');
@@ -3726,7 +3732,6 @@ class PluginManagerTest extends Base
     #[\PHPUnit\Framework\Attributes\DataProvider('pendingJournalActions')]
     public function testPendingJournalRefusesEveryEntryPoint(string $action, string $status): void
     {
-        $this->container['modMenuPrivateStateDir'] = $this->root . '/private';
         $this->assertSame([], $this->manager->recoverInterrupted($recovery));
         $this->assertSame('complete', $recovery['status']);
         $this->manager = (new PluginManager($this->container))->setDirectories($this->active, $this->disabled);

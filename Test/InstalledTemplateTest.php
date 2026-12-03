@@ -20,6 +20,15 @@ class InstalledTemplateTest extends Base
     private const INSTALLER_LINE = 'Kanboard\'s built-in plugin installer is off (PLUGIN_INSTALLER = false, the default). ModMenu is a separate installer for administrators: it keeps working while the plugins folder is writable and the PHP zip extension is loaded.';
     private const INSTALLER_WARNING = 'Kanboard\'s built-in plugin installer is also on (PLUGIN_INSTALLER = true). It doesn\'t share ModMenu\'s locks, so don\'t use both at the same time.';
 
+    private string $root;
+
+    public function setUp(): void
+    {
+        parent::setUp();
+        $this->root = sys_get_temp_dir() . '/modmenu-installed-' . uniqid();
+        $this->container['modMenuPrivateStateDir'] = $this->root . '/state';
+    }
+
     private function render(bool $pending, bool $installerEnabled): string
     {
         return $this->container['template']->render('ModMenu:settings/installed', [
@@ -81,7 +90,7 @@ class InstalledTemplateTest extends Base
     #[DataProvider('migrationStates')]
     public function testInstalledDeprecationUsesLocalMetadata(string $oldStatus, ?string $successorStatus, bool $showMigrate): void
     {
-        $root = sys_get_temp_dir() . '/modmenu-installed-' . uniqid();
+        $root = $this->root;
         $active = "$root/active";
         $disabled = "$root/disabled";
         $oldDir = $oldStatus === 'active' ? $active : $disabled;
