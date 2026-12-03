@@ -1424,19 +1424,20 @@ class PluginManager extends Base
         if (isset($this->heldLocks[$key])) {
             return null;
         }
-        $lockFailed = static fn () => new ModMenuException(t('Could not lock "%s" for installation.', $name));
         $keyFile = $this->journalKeyFile();
         $lockDir = OperationJournal::lockDir($keyFile);
-        SecureFile::ensureDir(dirname($lockDir), $lockFailed, $lockFailed);
-        SecureFile::ensureDir($lockDir, $lockFailed, $lockFailed);
-        $lock = SecureFile::openLockFile($lockDir . '/' . hash('sha256', $key) . '.lock', $lockFailed, $lockFailed);
+        $statePathFailed = static fn () => new ModMenuException(self::recoveryPathMessage(OperationJournal::STATE_DIR));
+        $lockPathFailed = static fn () => new ModMenuException(self::recoveryPathMessage(OperationJournal::STATE_DIR . '/locks'));
+        SecureFile::ensureDir(dirname($lockDir), $statePathFailed, $statePathFailed);
+        SecureFile::ensureDir($lockDir, $lockPathFailed, $lockPathFailed);
+        $lock = SecureFile::openLockFile($lockDir . '/' . hash('sha256', $key) . '.lock', $lockPathFailed, $lockPathFailed);
 
         if (! @flock($lock, LOCK_EX | LOCK_NB, $wouldBlock)) {
             fclose($lock);
             if ($wouldBlock) {
                 throw new ModMenuException(t('%s is busy with another ModMenu action. Try again in a moment.', $name), self::PLUGIN_LOCK_BUSY);
             }
-            throw $lockFailed();
+            throw new ModMenuException(t('Could not lock "%s" for installation.', $name));
         }
 
         if (! $this->recovering) {

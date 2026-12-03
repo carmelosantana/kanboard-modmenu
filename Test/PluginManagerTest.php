@@ -2001,7 +2001,7 @@ class PluginManagerTest extends Base
 
     public static function unusableJournalKeyPaths(): iterable
     {
-        yield 'missing directory' => ['absent/key.php', 'Could not lock &quot;Alpha&quot; for installation.'];
+        yield 'missing directory' => ['absent/key.php', 'ModMenu couldn&#039;t use the recovery path .modmenu-state. Check that it is owned by the web server user and has private permissions, then reload.'];
         yield 'non-PHP override' => ['custom.key', 'ModMenu could not create its journal key in the plugins folder.'];
     }
 
@@ -3504,7 +3504,13 @@ class PluginManagerTest extends Base
         $this->assertUnsafePluginLockIsRefused();
     }
 
-    private function assertUnsafePluginLockIsRefused(): void
+    public function testUnsafeStateFolderIsReportedWhenAcquiringPluginLock(): void
+    {
+        mkdir($this->active . '/.modmenu-state', 0755);
+        $this->assertUnsafePluginLockIsRefused('.modmenu-state');
+    }
+
+    private function assertUnsafePluginLockIsRefused(string $path = '.modmenu-state/locks'): void
     {
         $this->seedPlugin($this->active, 'Alpha', '1.0.0');
         $plugin = $this->active . '/Alpha';
@@ -3513,9 +3519,10 @@ class PluginManagerTest extends Base
 
         try {
             $this->manager->disable('Alpha');
-            $this->fail('Expected the unsafe lock file to be refused.');
+            $this->fail('Expected the unsafe lock path to be refused.');
         } catch (ModMenuException $e) {
-            $this->assertSame('Could not lock &quot;Alpha&quot; for installation.', $e->getMessage());
+            $message = "ModMenu couldn't use the recovery path $path. Check that it is owned by the web server user and has private permissions, then reload.";
+            $this->assertSame(htmlspecialchars($message), $e->getMessage());
         }
         $this->assertSame($before, $this->manager->installedMap());
         $this->assertSame($contents, file_get_contents($plugin . '/Plugin.php'));
