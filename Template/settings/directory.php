@@ -2,23 +2,27 @@
 <?= $this->render('ModMenu:settings/nav', ['tab' => $tab]) ?>
 
 <div class="modmenu-settings" data-slot="settings-page" data-layout="split">
-    <?php if (! empty($frozen) || (isset($private_ok) && ! $private_ok) || $errors): ?>
-        <div data-slot="settings-intro">
-            <?php if (! empty($frozen)): ?>
-                <?= $this->render('ModMenu:settings/frozen') ?>
-            <?php elseif (isset($private_ok) && ! $private_ok): ?>
-                <div class="modmenu-banner" role="alert"><?= e('Private sources must be reachable to change plugins') ?>. <?= t('Installs and updates are refused until every private source loads; see the errors below.') ?></div>
-            <?php endif ?>
+    <div data-slot="settings-intro">
+        <?php if (! empty($frozen)): ?>
+            <?= $this->render('ModMenu:settings/frozen') ?>
+        <?php elseif (isset($private_ok) && ! $private_ok): ?>
+            <div class="modmenu-banner" role="alert"><?= e('Private sources must be reachable to change plugins') ?>. <?= t('Installs and updates are refused until every private source loads; see the errors below.') ?></div>
+        <?php endif ?>
 
-            <?php foreach ($errors as $err): ?>
-                <?php if (($err['url'] ?? '') === ''): ?>
+        <?php foreach ($errors as $err): ?>
+            <?php if (($err['url'] ?? '') === ''): ?>
                 <div class="modmenu-banner"><?= $this->text->e($err['message']) ?></div>
-                <?php else: ?>
+            <?php else: ?>
                 <div class="modmenu-banner"><?= t('Could not load source: %s', $this->text->e($err['url'])) ?> — <?= $this->text->e($err['message']) ?></div>
-                <?php endif ?>
-            <?php endforeach ?>
-        </div>
-    <?php endif ?>
+            <?php endif ?>
+        <?php endforeach ?>
+
+        <?php if (! empty($plugin_installer_enabled)): ?>
+            <p class="alert alert-warning"><?= $this->text->e(t('Kanboard\'s built-in plugin installer is also on (PLUGIN_INSTALLER = true). It doesn\'t share ModMenu\'s locks, so don\'t use both at the same time.')) ?></p>
+        <?php else: ?>
+            <p class="alert alert-info"><?= $this->text->e(t('Kanboard\'s built-in plugin installer is off (PLUGIN_INSTALLER = false, the default). ModMenu is a separate installer for administrators: it keeps working while the plugins folder is writable and the PHP zip extension is loaded.')) ?></p>
+        <?php endif ?>
+    </div>
 
     <?php if (! empty($latest)): ?>
         <?= $this->render('ModMenu:settings/latest', ['latest' => $latest]) ?>

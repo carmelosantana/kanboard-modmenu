@@ -18,6 +18,7 @@ class InstalledTemplateTest extends Base
     private const SELF_LINE = 'This is ModMenu itself. It cannot be disabled or removed here. Update it from Browse.';
     private const PENDING_LINE = 'An update was just installed; the previous copy is removed on the next page load.';
     private const INSTALLER_LINE = 'Kanboard\'s built-in plugin installer is off (PLUGIN_INSTALLER = false, the default). ModMenu is a separate installer for administrators: it keeps working while the plugins folder is writable and the PHP zip extension is loaded.';
+    private const INSTALLER_WARNING = 'Kanboard\'s built-in plugin installer is also on (PLUGIN_INSTALLER = true). It doesn\'t share ModMenu\'s locks, so don\'t use both at the same time.';
 
     private function render(bool $pending, bool $installerEnabled): string
     {
@@ -55,11 +56,14 @@ class InstalledTemplateTest extends Base
         $html = $this->render(false, false);
         $this->assertStringContainsString(self::INSTALLER_LINE, $this->decoded($html));
         $this->assertStringContainsString('alert alert-info', $html);
+        $this->assertStringNotContainsString(self::INSTALLER_WARNING, $this->decoded($html));
     }
 
-    public function testInstallerNoteHiddenWhenPluginInstallerOn()
+    public function testInstallerWarningReplacesInfoWhenPluginInstallerOn()
     {
-        $this->assertStringNotContainsString(self::INSTALLER_LINE, $this->decoded($this->render(false, true)));
+        $html = $this->decoded($this->render(false, true));
+        $this->assertStringContainsString('<p class="alert alert-warning">' . self::INSTALLER_WARNING . '</p>', $html);
+        $this->assertStringNotContainsString(self::INSTALLER_LINE, $html);
     }
 
     public static function migrationStates(): array

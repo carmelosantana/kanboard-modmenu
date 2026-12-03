@@ -15,6 +15,9 @@ use Kanboard\Plugin\ModMenu\Model\PluginManager;
  */
 class BrowseToolbarTemplateTest extends Base
 {
+    private const INSTALLER_LINE = 'Kanboard\'s built-in plugin installer is off (PLUGIN_INSTALLER = false, the default). ModMenu is a separate installer for administrators: it keeps working while the plugins folder is writable and the PHP zip extension is loaded.';
+    private const INSTALLER_WARNING = 'Kanboard\'s built-in plugin installer is also on (PLUGIN_INSTALLER = true). It doesn\'t share ModMenu\'s locks, so don\'t use both at the same time.';
+
     private function browse(array $plugins, array $counts = [], array $extra = []): string
     {
         return $this->container['template']->render('ModMenu:settings/directory', $extra + [
@@ -22,6 +25,20 @@ class BrowseToolbarTemplateTest extends Base
             'category_counts' => $counts,
             'plugins' => array_map(fn ($p) => $p + ['version' => '1.0.0', 'status' => 'available', 'category' => 'Other', 'added' => '', 'last_updated' => ''], $plugins),
         ]);
+    }
+
+    public function testInstallerNoteShownWhenPluginInstallerOff()
+    {
+        $html = html_entity_decode($this->browse([], [], ['plugin_installer_enabled' => false]), ENT_QUOTES | ENT_HTML5);
+        $this->assertStringContainsString('<p class="alert alert-info">' . self::INSTALLER_LINE . '</p>', $html);
+        $this->assertStringNotContainsString(self::INSTALLER_WARNING, $html);
+    }
+
+    public function testInstallerWarningReplacesInfoWhenPluginInstallerOn()
+    {
+        $html = html_entity_decode($this->browse([], [], ['plugin_installer_enabled' => true]), ENT_QUOTES | ENT_HTML5);
+        $this->assertStringContainsString('<p class="alert alert-warning">' . self::INSTALLER_WARNING . '</p>', $html);
+        $this->assertStringNotContainsString(self::INSTALLER_LINE, $html);
     }
 
     private function sample(): string

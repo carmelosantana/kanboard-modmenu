@@ -2,17 +2,17 @@
 <?= $this->render('ModMenu:settings/nav', ['tab' => $tab]) ?>
 
 <div class="modmenu-settings" data-slot="settings-page" data-layout="split">
-    <?php if (! $is_configured || ! $plugin_installer_enabled): ?>
-        <div data-slot="settings-intro">
-            <?php if (! $is_configured): ?>
-                <?= $this->render('ModMenu:settings/not_configured', ['reason' => $not_configured_reason]) ?>
-            <?php endif ?>
+    <div data-slot="settings-intro">
+        <?php if (! $is_configured): ?>
+            <?= $this->render('ModMenu:settings/not_configured', ['reason' => $not_configured_reason]) ?>
+        <?php endif ?>
 
-            <?php if (! $plugin_installer_enabled): ?>
-                <p class="alert alert-info"><?= $this->text->e(t('Kanboard\'s built-in plugin installer is off (PLUGIN_INSTALLER = false, the default). ModMenu is a separate installer for administrators: it keeps working while the plugins folder is writable and the PHP zip extension is loaded.')) ?></p>
-            <?php endif ?>
-        </div>
-    <?php endif ?>
+        <?php if ($plugin_installer_enabled): ?>
+            <p class="alert alert-warning"><?= $this->text->e(t('Kanboard\'s built-in plugin installer is also on (PLUGIN_INSTALLER = true). It doesn\'t share ModMenu\'s locks, so don\'t use both at the same time.')) ?></p>
+        <?php else: ?>
+            <p class="alert alert-info"><?= $this->text->e(t('Kanboard\'s built-in plugin installer is off (PLUGIN_INSTALLER = false, the default). ModMenu is a separate installer for administrators: it keeps working while the plugins folder is writable and the PHP zip extension is loaded.')) ?></p>
+        <?php endif ?>
+    </div>
 
     <section data-slot="settings-section" data-own-actions>
         <header>

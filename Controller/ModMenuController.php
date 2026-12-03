@@ -172,6 +172,7 @@ class ModMenuController extends BaseController
             'errors' => $result['errors'],
             'updates' => $updates,
             'is_configured' => $manager->isConfigured(),
+            'plugin_installer_enabled' => (bool) PLUGIN_INSTALLER,
             'frozen' => $result['frozen'],
             'private_ok' => $result['private_ok'],
         ]));
