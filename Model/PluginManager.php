@@ -24,6 +24,7 @@ class PluginManager extends Base
     const MIGRATION_PLAN_CHANGED = 1;
     const MIGRATION_PLAN_CHANGED_MESSAGE = 'The plan changed since you confirmed it. Review it again.';
     const MIGRATION_SELF_UPDATE_MESSAGE = "A migration can't update ModMenu itself. Update ModMenu first, then migrate.";
+    const DEPENDENCY_SELF_UPDATE_MESSAGE = 'Update ModMenu first, then retry this change.';
     const PRIVATE_UNAVAILABLE = 'Private source unavailable';
     const ADOPT_OR_DISMISS = 'Listed by a private source: adopt or dismiss';
     const NOT_BOUND = '%s is not bound to a private source, so there is nothing to unbind.';
@@ -211,14 +212,11 @@ class PluginManager extends Base
         $requires = $this->installedPluginsDeps()[$successor]['requires']
             ?? self::normalizeDeps($entry['requires'] ?? []);
         $check = $this->forwardCheck($requires, $catalog, $map, self::privateSourceOf($entry));
-        $selfUpdate = $install && $successor === self::SELF;
+        $selfUpdate = ($install && $successor === self::SELF) || self::planUpdatesModMenu($check['plan']);
         foreach ($check['plan'] as $step) {
             // Dependencies cannot activate either side ahead of the switch.
             if (in_array($step['plugin'], [$old, $successor], true)) {
                 $check['blocked'] = true;
-            }
-            if ($step['plugin'] === self::SELF && in_array($step['action'], ['install', 'update'], true)) {
-                $selfUpdate = true;
             }
         }
 
@@ -838,6 +836,16 @@ class PluginManager extends Base
     public function installFromUrl(string $url, ?string $expectedName = null, bool $installDisabled = false): string
     {
         return $this->downloadAndInstall($url, $expectedName, $installDisabled);
+    }
+
+    public function updateFromUrl(string $url, string $name): string
+    {
+        $entry = $this->catalogEntry($name);
+        if (! PluginName::same($name, self::SELF) && ! empty($entry['requires'])) {
+            $check = $this->forwardCheck($entry['requires'], $this->catalog, null, self::privateSourceOf($entry));
+            self::assertNoDependencySelfUpdate($check['plan']);
+        }
+        return $this->installFromUrl($url, $name);
     }
 
     private function downloadAndInstall(
@@ -1623,12 +1631,7 @@ class PluginManager extends Base
         $rows = $this->updateRows($catalog);
         $result = ['updated' => [], 'failed' => []];
         foreach ($rows['available'] as $u) {
-            try {
-                $this->installFromUrl($u['download'], $u['plugin']);
-                $result['updated'][] = $u['plugin'];
-            } catch (ModMenuException $e) {
-                $result['failed'][$u['plugin']] = $e->getMessage();
-            }
+            $this->applyUpdateRow($u, $result);
         }
         $result['failed'] += $rows['blocked'];
         return $result;
@@ -1712,14 +1715,20 @@ class PluginManager extends Base
         do {
             $progress = false;
             foreach ($installs as $name => $entry) {
+                $source = ! empty($entry['private']) && is_string($entry['source_id'] ?? null) ? $entry['source_id'] : null;
+                $check = $this->forwardCheck($entry['requires'] ?? [], $catalog, null, $source);
+                if (self::planUpdatesModMenu($check['plan'])) {
+                    $result['failed'][$name] = e(self::DEPENDENCY_SELF_UPDATE_MESSAGE);
+                    unset($installs[$name]);
+                    continue;
+                }
                 $conflicts = $this->activeConflicts($name, $entry['conflicts'] ?? [], $entry['replaces'] ?? []);
                 if ($conflicts !== []) {
                     $result['skipped'][$name] = t('Conflicts with %s. Install it on its own to choose which to keep.', implode(', ', $conflicts));
                     unset($installs[$name]);
                     continue;
                 }
-                $source = ! empty($entry['private']) && is_string($entry['source_id'] ?? null) ? $entry['source_id'] : null;
-                if (! $this->forwardCheck($entry['requires'] ?? [], $catalog, null, $source)['satisfied']) {
+                if (! $check['satisfied']) {
                     continue;
                 }
                 try {
@@ -1751,7 +1760,7 @@ class PluginManager extends Base
     private function applyUpdateRow(array $row, array &$result): void
     {
         try {
-            $this->installFromUrl($row['download'], $row['plugin']);
+            $this->updateFromUrl($row['download'], $row['plugin']);
             $result['updated'][] = $row['plugin'];
         } catch (ModMenuException $e) {
             $result['failed'][$row['plugin']] = $e->getMessage();
@@ -1862,6 +1871,25 @@ class PluginManager extends Base
         return ['satisfied' => false, 'plan' => $plan, 'blocked' => $blocked, 'requires' => $forward['deps']];
     }
 
+    /** ModMenu must remain loadable to recover an interrupted dependency plan. */
+    public static function planUpdatesModMenu(array $plan): bool
+    {
+        foreach ($plan as $step) {
+            if (in_array($step['action'] ?? '', ['install', 'update'], true)
+                && PluginName::same((string) ($step['plugin'] ?? ''), self::SELF)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static function assertNoDependencySelfUpdate(array $plan): void
+    {
+        if (self::planUpdatesModMenu($plan)) {
+            throw new ModMenuException(e(self::DEPENDENCY_SELF_UPDATE_MESSAGE));
+        }
+    }
+
     /**
      * Execute a resolve plan deps-first, then activate the target. Aborts before
      * any action if the plan contains an unresolvable step (no partial activation).
@@ -1873,6 +1901,7 @@ class PluginManager extends Base
     public function resolveAndActivate(string $name, string $action, string $target, array $plan): void
     {
         $this->guard()->assertCanStart();
+        self::assertNoDependencySelfUpdate($plan);
         if ($action === 'install') {
             // Before any dependency is installed or enabled for it.
             $this->assertListedAs($name);
@@ -1900,6 +1929,7 @@ class PluginManager extends Base
         array $replaces = [],
         ?string $confirmedDigest = null
     ): array {
+        self::assertNoDependencySelfUpdate($plan);
         $conflicts = $this->activeConflicts($name, $declared, $replaces);
         $locks = array_merge([$name], self::planPlugins($plan), $conflicts);
 
@@ -2213,6 +2243,7 @@ class PluginManager extends Base
     /** A failed activation keeps new copies disabled and keeps updates in place. */
     public function resolveDependencies(array $plan, ?OperationJournal $journal = null, bool $keepInstalled = false): void
     {
+        self::assertNoDependencySelfUpdate($plan);
         foreach ($plan as $step) {
             if (($step['action'] ?? '') === 'unresolvable') {
                 throw new ModMenuException(t('"%s" cannot be resolved automatically. Install it manually first.', $step['plugin'] ?? '?'));
@@ -2247,7 +2278,7 @@ class PluginManager extends Base
                             throw new ModMenuException(t('The dependency plan changed; try again.'));
                         }
                     }
-                    if ($journal === null || ($keepInstalled && PluginName::same($name, self::SELF))) {
+                    if ($journal === null) {
                         $this->installFromUrl((string) $step['download'], $name);
                     } else {
                         $this->downloadAndInstall((string) $step['download'], $name, false, $journal, keepUpdatedCopy: $keepInstalled);

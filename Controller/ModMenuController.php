@@ -795,6 +795,9 @@ class ModMenuController extends BaseController
 
         $requires = $this->requiresFor($name, $action, $catalog, $manager);
         $check = $manager->forwardCheck($requires, $catalog, null, $this->dependencySource($name, $action, $catalog));
+        if ($this->refuseDependencySelfUpdate($check['plan'], $action)) {
+            return;
+        }
         $conflictsBefore = $manager->activeConflicts($name, $declared, $replaces);
         $digest = $this->request->getRawValue('plan_digest');
         if (! is_string($digest)) {
@@ -984,6 +987,9 @@ class ModMenuController extends BaseController
         $manager  = $this->manager();
         $requires = $this->requiresFor($name, $action, $catalog, $manager);
         $check    = $manager->forwardCheck($requires, $catalog, null, $this->dependencySource($name, $action, $catalog));
+        if ($this->refuseDependencySelfUpdate($check['plan'], $action)) {
+            return;
+        }
         $entry    = $action === 'install' ? self::catalogEntry($catalog, $name) : [];
         $target   = (string) ($entry['download'] ?? '');
 
@@ -1040,7 +1046,7 @@ class ModMenuController extends BaseController
         $manager = $this->manager();
         try {
             $manager->setCatalog($catalog, $guard);
-            $name = $manager->installFromUrl($url, $expected);
+            $name = $manager->updateFromUrl($url, $expected);
         } catch (ModMenuException $e) {
             $this->flashFailure($e->getMessage());
             $this->backToDirectory();
@@ -1187,6 +1193,9 @@ class ModMenuController extends BaseController
         }
 
         $check = $manager->forwardCheck($requires, $catalog, null, $this->dependencySource($name, $action, $catalog));
+        if ($this->refuseDependencySelfUpdate($check['plan'], $action)) {
+            return;
+        }
 
         if ($check['satisfied']) {
             $this->runAndFlash(function (PluginManager $m) use ($name, $action, $target, $catalog, $guard) {
@@ -1231,9 +1240,19 @@ class ModMenuController extends BaseController
         return $needed === [] ? '' : ' ' . t('Needed: %s.', implode(', ', $needed));
     }
 
+    private function refuseDependencySelfUpdate(array $plan, string $action): bool
+    {
+        if (! PluginManager::planUpdatesModMenu($plan)) {
+            return false;
+        }
+        $this->flashFailure(e(PluginManager::DEPENDENCY_SELF_UPDATE_MESSAGE));
+        $action === 'install' ? $this->backToDirectory() : $this->backToInstalled();
+        return true;
+    }
+
     /**
      * Conflict gate for enable/install: when X conflicts with an active plugin,
-     * render the confirm page instead of acting. Returns true when it rendered.
+     * handle the request with a confirmation or a refusal.
      */
     private function promptOnConflict(string $name, string $action, array $declared = [], array $replaces = [], ?array $catalog = null): bool
     {
@@ -1245,6 +1264,9 @@ class ModMenuController extends BaseController
         $catalog ??= $this->catalog();
         $requires = $this->requiresFor($name, $action, $catalog, $manager);
         $check = $manager->forwardCheck($requires, $catalog, null, $this->dependencySource($name, $action, $catalog));
+        if ($this->refuseDependencySelfUpdate($check['plan'], $action)) {
+            return true;
+        }
         $this->response->html($this->helper->layout->config('ModMenu:plugin/conflict', [
             'title'     => t('ModMenu'),
             'name'      => $name,

@@ -1799,6 +1799,49 @@ class PluginManagerTest extends Base
         $this->assertSame(['Alpha' => '1.1.0', 'Beta' => '1.0.0', 'Gamma' => '1.1.0'], $versions);
     }
 
+    /** @dataProvider bulkModMenuDependencyPaths */
+    public function testBulkChangesRefusePluginsThatNeedAModMenuUpdate(string $action, bool $installed): void
+    {
+        $this->seedNamespaced('ModMenu', '1.0.0');
+        if ($installed) {
+            $this->seedNamespaced('Alpha', '1.0.0');
+        }
+        $modMenu = $this->makeZip('ModMenu', '2.0.0');
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        if ($action === 'updateAll') {
+            $downloader->expects($this->once())->method('download')->with('https://x/mm.zip')->willReturn($modMenu);
+        } else {
+            $downloader->expects($this->never())->method('download');
+        }
+        $this->manager->setArchiveDownloader($downloader);
+        $catalog = [
+            'Alpha' => [
+                'version' => '2.0.0', 'download' => 'https://x/alpha.zip', 'sha256' => str_repeat('0', 64),
+                'requires' => [['plugin' => 'ModMenu', 'min_version' => '2.0.0']],
+            ],
+            'ModMenu' => ['version' => '2.0.0', 'download' => 'https://x/mm.zip', 'sha256' => hash_file('sha256', $modMenu)],
+        ];
+
+        $result = $action === 'updateAll'
+            ? $this->manager->updateAll($catalog)
+            : $this->manager->applySelected(['Alpha'], $catalog);
+
+        $this->assertSame(['Alpha' => 'Update ModMenu first, then retry this change.'], $result['failed']);
+        $this->assertSame($action === 'updateAll' ? ['ModMenu'] : [], $result['updated']);
+        $versions = array_column($this->manager->listInstalled(), 'version', 'name');
+        $this->assertSame($installed ? '1.0.0' : null, $versions['Alpha'] ?? null);
+        $this->assertSame($action === 'updateAll' ? '2.0.0' : '1.0.0', $versions['ModMenu']);
+    }
+
+    public static function bulkModMenuDependencyPaths(): array
+    {
+        return [
+            'update all, including the direct ModMenu update' => ['updateAll', true],
+            'selected update' => ['applySelected', true],
+            'selected install' => ['applySelected', false],
+        ];
+    }
+
     // ── applySelected: bulk install and update of the plugins the admin ticked ──
 
     public function testApplySelectedUpdatesOnlyTheTickedPlugins()
@@ -2122,6 +2165,49 @@ class PluginManagerTest extends Base
         $this->assertSame('active', $installed['Alpha']['status']);
         $this->assertSame('disabled', $installed['Beta']['status']);
         $this->assertSame([], OperationJournal::pending($dir));
+    }
+
+    /** @dataProvider modMenuDependencyActivationPaths */
+    public function testActivationRefusesAModMenuDependencySwapBeforeAnyChange(bool $withConflict, bool $modMenuInstalled): void
+    {
+        $this->seedPlugin($this->disabled, 'Beta', '1.0.0');
+        $this->seedPlugin($this->active, 'Rival', '1.0.0');
+        if ($modMenuInstalled) {
+            $this->seedNamespaced('ModMenu', '1.0.0');
+        }
+        $catalog = [
+            'ModMenu' => ['version' => '2.0.0', 'download' => 'https://x/mm.zip', 'sha256' => str_repeat('0', 64)],
+            'Target' => ['version' => '1.0.0', 'download' => 'https://x/target.zip', 'sha256' => str_repeat('0', 64)],
+        ];
+        $requires = [['plugin' => 'Beta'], ['plugin' => 'modmenu', 'min_version' => '2.0.0']];
+        $plan = $this->manager->forwardCheck($requires, $catalog)['plan'];
+        $this->assertSame(['enable', $modMenuInstalled ? 'update' : 'install'], array_column($plan, 'action'));
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $downloader->expects($this->never())->method('download');
+        $this->manager->setArchiveDownloader($downloader)->setCatalog($catalog);
+        $before = $this->manager->installedMap();
+
+        try {
+            if ($withConflict) {
+                $this->manager->resolveConflictsAndActivate('Target', 'install', $catalog['Target']['download'], $plan, ['Rival']);
+            } else {
+                $this->manager->resolveAndActivate('Target', 'install', $catalog['Target']['download'], $plan);
+            }
+            $this->fail('A dependency plan that installs or updates ModMenu must be refused.');
+        } catch (ModMenuException $e) {
+            $this->assertSame('Update ModMenu first, then retry this change.', $e->getMessage());
+        }
+
+        $this->assertSame($before, $this->manager->installedMap());
+    }
+
+    public static function modMenuDependencyActivationPaths(): array
+    {
+        return [
+            'dependency confirmation updates ModMenu' => [false, true],
+            'conflict confirmation updates ModMenu' => [true, true],
+            'dependency confirmation installs ModMenu' => [false, false],
+        ];
     }
 
     /** @dataProvider activationPaths */

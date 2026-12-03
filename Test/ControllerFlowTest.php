@@ -1859,6 +1859,46 @@ class ControllerFlowTest extends Base
         $this->assertSame('disabled', $manager->installedMap()['Foundation']['status']);
     }
 
+    /** @dataProvider modMenuDependencyActions */
+    public function testPluginChangeAsksTheAdminToUpdateModMenuFirst(string $action, bool $conflict): void
+    {
+        $requires = [['plugin' => 'ModMenu', 'min_version' => '2.0.0']];
+        $manager = $this->migrationFixture('Harbor', ['version' => '1.0.0', 'requires' => $requires]);
+        $root = $this->migrationFixtureRoot;
+        $this->container['modMenuPrivateStateDir'] = $root . '/state';
+        mkdir($root . '/active/ModMenu');
+        file_put_contents($root . '/active/ModMenu/Plugin.php', '<?php');
+        file_put_contents($root . '/active/ModMenu/plugin.json', '{"version":"1.0.0"}');
+        $downloader = $this->createMock(ArchiveDownloader::class);
+        $downloader->expects($this->never())->method('download');
+        $manager->setArchiveDownloader($downloader);
+        $catalog = [
+            'Alpha' => [
+                'download' => 'https://x/alpha.zip', 'sha256' => str_repeat('0', 64), 'requires' => $requires,
+                'conflicts' => $conflict ? ['ShadcnTheme'] : [],
+            ],
+            'ModMenu' => ['version' => '2.0.0', 'download' => 'https://x/mm.zip', 'sha256' => str_repeat('0', 64)],
+        ];
+        $before = $manager->installedMap();
+        $this->post(['name' => $action === 'enable' ? 'Harbor' : 'Alpha']);
+
+        $this->controller($manager, $catalog)->$action();
+
+        $this->assertSame(['failure' => 'Update ModMenu first, then retry this change.'], $this->flashes);
+        $this->assertSame([], $this->bodies);
+        $this->assertSame($before, $manager->installedMap());
+    }
+
+    public static function modMenuDependencyActions(): array
+    {
+        return [
+            'install' => ['install', false],
+            'install with a conflict' => ['install', true],
+            'enable' => ['enable', false],
+            'update' => ['update', false],
+        ];
+    }
+
     /** @dataProvider catalogDownloadActions */
     public function testCatalogDownloadActionsRefuseMismatchedChecksums(string $action, bool $dependency, bool $installed)
     {
@@ -1915,7 +1955,7 @@ class ControllerFlowTest extends Base
     {
         $catalog = ['Alpha' => ['download' => 'https://x/alpha.zip']];
         $m = $this->manager();
-        $m->expects($this->once())->method('installFromUrl')->with('https://x/alpha.zip', 'Alpha')->willReturn('Alpha');
+        $m->expects($this->once())->method('updateFromUrl')->with('https://x/alpha.zip', 'Alpha')->willReturn('Alpha');
         $m->method('conflictWarning')->willReturn('');
         $this->post(['name' => 'Alpha', 'archive_url' => 'https://elsewhere/other.zip']);
 
@@ -1927,7 +1967,7 @@ class ControllerFlowTest extends Base
     public function testUpdateRefusesAPluginMissingFromTheCatalog()
     {
         $m = $this->manager();
-        $m->expects($this->never())->method('installFromUrl');
+        $m->expects($this->never())->method('updateFromUrl');
         $this->post(['name' => 'Ghost', 'archive_url' => 'https://x/ghost.zip']);
 
         $this->controller($m, [])->update();
