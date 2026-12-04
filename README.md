@@ -217,6 +217,10 @@ access and install plugins through ModMenu.
 - Anyone who can write to `data/modmenu_disabled/` can modify disabled copies.
   Rolling back an interrupted Disable or Migrate can reactivate one of those
   copies without a new administrator action.
+- When ModMenu deletes a disabled plugin, someone who can write to
+  `data/modmenu_disabled/` can race the deletion and redirect it into the
+  plugins folder. This has been possible since at least 1.10. Deleting by folder
+  handle is planned for 1.12.
 - A 1.10 request still running during ModMenu's self-update uses the old locks
   in the data folder. It can overlap a 1.11 request using the new locks.
 - On upgrade, ModMenu imports pending 1.10 journals once under 1.10's rules.

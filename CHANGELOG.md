@@ -33,6 +33,7 @@ Recovery and rollback messages changed from 1.10.0:
 - Rolling back an interrupted Disable or Migrate can reactivate a plugin copy that sat in the data folder, where someone with write access could have changed it. Checking those copies before reactivating them is tracked in Idea ticket Kanboard #7856.
 - A 1.10 request still running during the self-update can overlap a 1.11 request because it uses the old locks in the data folder.
 - ModMenu imports pending 1.10 journals once under 1.10's rules. Until the import, someone with write access to the data folder can still delete a journal or restore an earlier signed record of the same open change.
+- Someone who can write only to Kanboard's data folder can race the deletion of a disabled plugin and redirect it into the plugins folder. This is present since at least 1.10. ModMenu checks each folder in the data folder before deleting it, but PHP has no way to keep that check bound to the folder it deletes. Deleting by folder handle is planned for 1.12 (Kanboard #7890).
 - Replacing the plugins folder without keeping `plugins/.modmenu-state` loses pending journals. This can happen during a container upgrade. In 1.10 the journals stayed in the data folder and ModMenu set them aside with a notice.
 
 ---
