@@ -5,7 +5,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
-## 1.11.0 — 2026-12-03
+## 1.11.0 — 2026-12-05
 
 ### Security and reliability
 
