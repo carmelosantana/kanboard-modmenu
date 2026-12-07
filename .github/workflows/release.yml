@@ -9,11 +9,11 @@ permissions:
   contents: read
 jobs:
   test:
-    uses: carmelosantana/kanboard-plugin-ci/.github/workflows/plugin-test.yml@53ad747892fe337ac3a60fabf2e3cf92d6c60c7b # harness 2026-12-02
+    uses: carmelosantana/kanboard-plugin-ci/.github/workflows/plugin-test.yml@27f038dfc951e7419b1508662df46c588e443a07 # harness 2026-12-07
   release:
     needs: test
     permissions:
       contents: write
-    uses: carmelosantana/kanboard-plugin-ci/.github/workflows/plugin-release.yml@53ad747892fe337ac3a60fabf2e3cf92d6c60c7b # harness 2026-12-02
+    uses: carmelosantana/kanboard-plugin-ci/.github/workflows/plugin-release.yml@27f038dfc951e7419b1508662df46c588e443a07 # harness 2026-12-07
     with:
       ship-docs: false

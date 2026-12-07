@@ -102,7 +102,7 @@ class PluginTest extends Base
         $logger = new class extends \Kanboard\Core\Log\Logger {
             public array $records = [];
 
-            public function log($level, $message, array $context = array())
+            public function log($level, \Stringable|string $message, array $context = array()): void
             {
                 $this->records[] = [$level, (string) $message];
             }
