@@ -5,6 +5,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## 1.11.1 — 2026-12-11
+
+- Removed a PHP 8.5 deprecation (`curl_close`).
+- The settings sidebar marks ModMenu as the current page.
+- Lighter dividers, neutral fills and no uppercase labels.
+
 ## 1.11.0 — 2026-12-05
 
 ### Security and reliability

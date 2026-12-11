@@ -10,7 +10,7 @@ class HarborTokensTest extends Base
 {
     private const KIT_TOKENS = [
         'border', 'chart-1', 'destructive', 'muted', 'muted-foreground',
-        'primary', 'primary-foreground', 'radius', 'success', 'warning',
+        'primary', 'primary-foreground', 'radius', 'row-line', 'secondary', 'success', 'warning',
     ];
 
     public function testOwnCssHexOnlyAsTokenFallbacks(): void
