@@ -182,7 +182,8 @@ class StylesheetTest extends TestCase
     public function testCategoryBadgeUsesThemeTokens()
     {
         $body = $this->rule('.modmenu-category');
-        $this->assertMatchesRegularExpression('/background\s*:\s*var\(--muted/', $body);
+        // A neutral chip surface: --muted is a tinted colour in the default preset.
+        $this->assertMatchesRegularExpression('/background\s*:\s*var\(--secondary/', $body);
         $this->assertMatchesRegularExpression('/(^|;)\s*color\s*:\s*var\(--muted-foreground/', $body);
     }
 

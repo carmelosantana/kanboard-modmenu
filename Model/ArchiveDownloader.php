@@ -336,7 +336,8 @@ class ArchiveDownloader
                 curl_getinfo($curl, CURLINFO_REDIRECT_URL) ?: null,
             ];
         } finally {
-            curl_close($curl);
+            // curl_close() has had no effect since PHP 8.0 and is deprecated in 8.5; dropping the handle frees it.
+            unset($curl);
         }
     }
 
