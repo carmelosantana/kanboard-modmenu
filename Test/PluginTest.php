@@ -17,7 +17,7 @@ class PluginTest extends Base
     {
         $plugin = new Plugin($this->container);
         $manifest = json_decode(file_get_contents(__DIR__ . '/../plugin.json'), true, 512, JSON_THROW_ON_ERROR);
-        $this->assertSame('1.11.1', $manifest['version']);
+        $this->assertSame('1.11.2', $manifest['version']);
         $this->assertSame($manifest['version'], $plugin->getPluginVersion());
     }
 
@@ -102,7 +102,7 @@ class PluginTest extends Base
         $logger = new class extends \Kanboard\Core\Log\Logger {
             public array $records = [];
 
-            public function log($level, \Stringable|string $message, array $context = array()): void
+            public function log($level, $message, array $context = array())
             {
                 $this->records[] = [$level, (string) $message];
             }

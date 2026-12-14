@@ -5,6 +5,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## 1.11.2 — 2026-12-14
+
+- Pin the Composer installer used by CI to version 2.11.4 and verify its SHA-384 checksum.
+- Restore the test suite on Kanboard 1.2.58 by matching its logger method signature.
+
 ## 1.11.1 — 2026-12-11
 
 - Removed a PHP 8.5 deprecation (`curl_close`).
