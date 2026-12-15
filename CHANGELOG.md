@@ -5,6 +5,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## 1.11.2 — 2026-12-15
+
+- Pin Composer 2.11.4 in CI and verify its SHA-256 checksum.
+- Support both older and current Kanboard logger signatures in the test suite.
+
 ## 1.11.1 — 2026-12-11
 
 - Removed a PHP 8.5 deprecation (`curl_close`).

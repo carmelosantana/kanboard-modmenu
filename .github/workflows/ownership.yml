@@ -41,7 +41,7 @@ jobs:
           php-version: '8.4'
           extensions: pdo_sqlite, gd, mbstring, zip, intl, posix
           coverage: none
-          tools: composer
+          tools: composer:2.11.4@sha256:564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de
 
       - name: Install Kanboard dev dependencies
         run: composer install -d kanboard --no-interaction --no-progress --prefer-dist

@@ -17,7 +17,7 @@ class PluginTest extends Base
     {
         $plugin = new Plugin($this->container);
         $manifest = json_decode(file_get_contents(__DIR__ . '/../plugin.json'), true, 512, JSON_THROW_ON_ERROR);
-        $this->assertSame('1.11.1', $manifest['version']);
+        $this->assertSame('1.11.2', $manifest['version']);
         $this->assertSame($manifest['version'], $plugin->getPluginVersion());
     }
 
@@ -99,14 +99,25 @@ class PluginTest extends Base
     /** Swap the container logger for one that records every call. */
     private function captureLogger(): object
     {
-        $logger = new class extends \Kanboard\Core\Log\Logger {
-            public array $records = [];
+        if ((new \ReflectionMethod(\Kanboard\Core\Log\Logger::class, 'log'))->hasReturnType()) {
+            $logger = new class extends \Kanboard\Core\Log\Logger {
+                public array $records = [];
 
-            public function log($level, \Stringable|string $message, array $context = array()): void
-            {
-                $this->records[] = [$level, (string) $message];
-            }
-        };
+                public function log($level, \Stringable|string $message, array $context = array()): void
+                {
+                    $this->records[] = [$level, (string) $message];
+                }
+            };
+        } else {
+            $logger = new class extends \Kanboard\Core\Log\Logger {
+                public array $records = [];
+
+                public function log($level, $message, array $context = array())
+                {
+                    $this->records[] = [$level, (string) $message];
+                }
+            };
+        }
         $this->container['logger'] = $logger;
         return $logger;
     }
