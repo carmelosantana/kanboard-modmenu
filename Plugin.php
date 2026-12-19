@@ -3,6 +3,7 @@
 namespace Kanboard\Plugin\ModMenu;
 
 use Kanboard\Core\Plugin\Base;
+use Kanboard\Plugin\ModMenu\Model\McpTools;
 use Kanboard\Plugin\ModMenu\Model\PluginSwap;
 
 /**
@@ -83,6 +84,9 @@ class Plugin extends Base
         $this->route->addRoute('config/modmenu/plugin/apply-selected', 'ModMenuController', 'applySelected', 'ModMenu');
         $this->route->addRoute('config/modmenu/installed/catalog', 'ModMenuController', 'installedCatalog', 'ModMenu');
         $this->route->addRoute('config/modmenu/plugin/conflict', 'ModMenuController', 'resolveConflict', 'ModMenu');
+        $this->route->addRoute('config/modmenu/request', 'ChangeRequestController', 'show', 'ModMenu');
+        $this->route->addRoute('config/modmenu/request/approve', 'ChangeRequestController', 'approve', 'ModMenu');
+        $this->route->addRoute('config/modmenu/request/decline', 'ChangeRequestController', 'decline', 'ModMenu');
         $this->route->addRoute('config/modmenu/upload', 'UploadController', 'upload', 'ModMenu');
 
         if ($this->isModMenuRequest()) {
@@ -93,7 +97,7 @@ class Plugin extends Base
 
     private static function isModMenuController(mixed $controller, mixed $plugin): bool
     {
-        return $plugin === 'ModMenu' && in_array($controller, ['ModMenuController', 'UploadController'], true);
+        return $plugin === 'ModMenu' && in_array($controller, ['ModMenuController', 'ChangeRequestController', 'UploadController'], true);
     }
 
     private function isModMenuRequest(): bool
@@ -110,6 +114,24 @@ class Plugin extends Base
         }
 
         return self::isModMenuController($controller, $plugin);
+    }
+
+    /**
+     * Handlers for mcp-tools.json, read by the McpServer plugin when it is installed.
+     *
+     * @return array<string, \Closure(array): array>
+     */
+    public function getMcpHandlers(): array
+    {
+        $tools = new McpTools($this->container);
+        return [
+            'createRequest' => $tools->createRequest(...),
+            'listInstalled' => $tools->listInstalled(...),
+            'listRequests' => $tools->listRequests(...),
+            'previewChange' => $tools->previewChange(...),
+            'searchDirectory' => $tools->searchDirectory(...),
+            'withdrawRequest' => $tools->withdrawRequest(...),
+        ];
     }
 
     public function getPluginName(): string
@@ -129,7 +151,7 @@ class Plugin extends Base
 
     public function getPluginVersion(): string
     {
-        return '1.11.2';
+        return '1.12.0';
     }
 
     public function getCompatibleVersion(): string

@@ -1,0 +1,44 @@
+{
+    "plugin": "ModMenu",
+    "version": "1.12.0",
+    "tools": [
+        {
+            "name": "modmenu_plugins",
+            "title": "ModMenu plugins",
+            "description": "List installed Kanboard plugins, search the ModMenu plugin directory, find updates, preview an install or update, or check change requests. Use directory with status update to find newer versions, then preview the exact names and pass its plan_digest to modmenu_request. Nothing is installed or updated here. App administrators only.",
+            "profiles": ["admin"],
+            "annotations": {"readOnlyHint": true},
+            "argumentSchemas": {
+                "query": {"type": "string", "maxLength": 100, "description": "Text to find in a plugin's name, title or description."},
+                "status": {"type": "string", "enum": ["any", "available", "update", "installed", "disabled"], "description": "update means a newer version is listed. Defaults to any."},
+                "names": {"type": "array", "items": {"type": "string"}, "maxItems": 20, "description": "1 to 20 exact plugin names from installed or directory."},
+                "request_id": {"type": "string", "maxLength": 17, "description": "Show one request with its plan and results. Omit to list the newest 20."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Defaults to 50."},
+                "offset": {"type": "integer", "minimum": 0, "description": "next_offset from the last page."}
+            },
+            "actions": [
+                {"name": "installed", "handler": "listInstalled", "params": {"required": [], "optional": ["limit", "offset"]}, "errors": []},
+                {"name": "directory", "handler": "searchDirectory", "params": {"required": [], "optional": ["query", "status", "limit", "offset"]}, "errors": []},
+                {"name": "preview", "handler": "previewChange", "params": {"required": ["names"], "optional": []}, "errors": []},
+                {"name": "requests", "handler": "listRequests", "params": {"required": [], "optional": ["request_id"]}, "errors": []}
+            ]
+        },
+        {
+            "name": "modmenu_request",
+            "title": "ModMenu change request",
+            "description": "Create a ModMenu request to install or update Kanboard plugins from the directory, or withdraw your own pending request. Preview the change first with modmenu_plugins. Nothing changes until a person signed in as an administrator opens approve_url and approves, within 24 hours. One request holds up to 20 plugins. App administrators only.",
+            "profiles": ["admin"],
+            "annotations": {"readOnlyHint": false},
+            "argumentSchemas": {
+                "names": {"type": "array", "items": {"type": "string"}, "maxItems": 20, "description": "The same names you previewed."},
+                "plan_digest": {"type": "string", "maxLength": 64, "description": "From preview. Refused if a version, checksum or source has changed since."},
+                "request_id": {"type": "string", "maxLength": 17, "description": "A pending request you created."}
+            },
+            "actions": [
+                {"name": "create", "handler": "createRequest", "params": {"required": ["names", "plan_digest"], "optional": []}, "errors": []},
+                {"name": "withdraw", "handler": "withdrawRequest", "params": {"required": ["request_id"], "optional": []}, "errors": []}
+            ]
+        }
+    ],
+    "errors": {}
+}

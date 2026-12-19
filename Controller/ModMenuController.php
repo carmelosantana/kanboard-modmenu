@@ -4,6 +4,8 @@ namespace Kanboard\Plugin\ModMenu\Controller;
 
 use Kanboard\Controller\BaseController;
 use Kanboard\Core\Controller\AccessForbiddenException;
+use Kanboard\Plugin\ModMenu\Model\BatchReport;
+use Kanboard\Plugin\ModMenu\Model\ChangeRequests;
 use Kanboard\Plugin\ModMenu\Model\PluginManager;
 use Kanboard\Plugin\ModMenu\Model\PluginSwap;
 use Kanboard\Plugin\ModMenu\Model\ArchiveDownloader;
@@ -141,6 +143,7 @@ class ModMenuController extends BaseController
             'title' => t('ModMenu'),
             'tab' => 'installed',
             'plugins' => $plugins,
+            'pending_requests' => (new ChangeRequests($this->container))->pending(),
             'is_configured' => $manager->isConfigured(),
             'not_configured_reason' => $manager->notConfiguredReason(),
             'self_name' => PluginManager::SELF,
@@ -926,6 +929,7 @@ class ModMenuController extends BaseController
             return;
         }
         [$catalog, $guard] = $guarded;
+        $report = new BatchReport();
         try {
             $result = $this->manager()->applySelected($names, $catalog, $guard);
         } catch (ModMenuException $e) {
@@ -934,34 +938,10 @@ class ModMenuController extends BaseController
             return;
         }
 
-        $parts = [];
-        if ($result['installed'] !== []) {
-            $parts[] = t('Installed %d: %s.', count($result['installed']), implode(', ', $result['installed']));
-        }
-        if ($result['updated'] !== []) {
-            $parts[] = t('Updated %d: %s.', count($result['updated']), implode(', ', $result['updated']));
-        }
         $selfUpdated = in_array(PluginManager::SELF, $result['updated'], true);
-        if ($selfUpdated) {
-            $version = (string) PluginSwap::readVersion(PLUGINS_DIR . '/' . PluginManager::SELF);
-            $parts[] = t('ModMenu updated to %s. The previous copy is removed once the new version has loaded.', $version);
-        }
-        foreach (['skipped' => 'Skipped %s.', 'failed' => 'Could not change %s.'] as $kind => $format) {
-            if ($result[$kind] !== []) {
-                $lines = [];
-                foreach ($result[$kind] as $plugin => $message) {
-                    $lines[] = $plugin . ' (' . $message . ')';
-                }
-                $parts[] = t($format, implode('; ', $lines));
-            }
-        }
 
         // Core renders one flash (success wins): anything not done makes the whole report a failure.
-        if ($result['skipped'] !== [] || $result['failed'] !== []) {
-            $this->flashFailure(implode(' ', $parts));
-        } else {
-            $this->flashSuccess(implode(' ', $parts));
-        }
+        $this->flashResult($report->text($result), $result['skipped'] !== [] || $result['failed'] !== []);
         ($toDirectory && ! $selfUpdated) ? $this->backToDirectory() : $this->backToInstalled();
     }
 

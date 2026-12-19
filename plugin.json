@@ -1,6 +1,6 @@
 {
     "name": "ModMenu",
-    "version": "1.11.2",
+    "version": "1.12.0",
     "description": "A standalone plugin manager: browse, install, upload, enable/disable, update, and uninstall Kanboard plugins.",
     "author": "Carmelo Santana",
     "homepage": "https://github.com/carmelosantana/kanboard-modmenu",
@@ -12,6 +12,11 @@
             "plugin": "Harbor",
             "min_version": "2.3.0",
             "reason": "Settings layouts and status colors"
+        },
+        {
+            "plugin": "McpServer",
+            "min_version": "0.7.0",
+            "reason": "Lets agents browse plugins and request installs over MCP"
         }
     ]
 }

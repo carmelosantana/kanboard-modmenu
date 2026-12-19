@@ -5,6 +5,18 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## 1.12.0 — 2026-12-19
+
+### Added
+
+- Agents can browse plugins, preview installs and updates, and ask for them over MCP. This needs McpServer 0.7.0 or newer and an administrator's token on `/mcp/admin`. ModMenu works as before without McpServer.
+- Nothing is installed over MCP. An administrator reviews each request on a new page in ModMenu, which names the version, checksum and download host, and approves or declines it. Installed shows a notice while requests are waiting.
+- A request expires after 24 hours. If a version, checksum or source changes after it was made, the page shows the new plan and asks for another review.
+
+### Changed
+
+- Bulk install and update can check a plan digest before any download. The bulk buttons on Installed and Browse work as before.
+
 ## 1.11.2 — 2026-12-15
 
 - Pin Composer 2.11.4 in CI and verify its SHA-256 checksum.
