@@ -142,6 +142,8 @@
 @media (prefers-reduced-motion: reduce) { .modmenu-hero__track, .modmenu-hero__dot { transition: none; } }
 
 /* Change requests: the notice on Installed and the review page. */
+.modmenu-dep--pending { background: color-mix(in srgb, var(--primary, #4a6fa5) 10%, transparent); border: 1px solid color-mix(in srgb, var(--primary, #4a6fa5) 35%, transparent); border-left: 3px solid var(--primary, #4a6fa5); color: inherit; }
+.modmenu-dep--pending > .fa { color: var(--primary, #4a6fa5); }
 .modmenu-requests { margin-bottom: 1rem; }
 .modmenu-requests ul { list-style: none; margin: 0.25rem 0 0; padding: 0; }
 .modmenu-requests li { overflow-wrap: anywhere; }

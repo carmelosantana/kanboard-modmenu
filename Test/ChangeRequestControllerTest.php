@@ -345,6 +345,27 @@ class ChangeRequestControllerTest extends Base
         $this->assertStringContainsString('cannot run', $this->flashes['failure']);
     }
 
+    /** One name may have been handled on Browse meanwhile. The rest still runs, and the page says what was skipped. */
+    public function testANameThatNeedsNothingAnymoreIsSkipped(): void
+    {
+        $catalog = ['Beta' => $this->release('Beta', '1.0.0'), 'Gamma' => $this->release('Gamma', '1.0.0')];
+        [$id] = $this->request(['Beta', 'Gamma'], $catalog);
+        $this->manager->applySelected(['Gamma'], $catalog);
+        $this->open($id);
+        $this->controller($catalog)->show();
+        $this->assertStringContainsString('Will be skipped', $this->bodies[0]);
+        $this->assertStringContainsString('Already up to date.', $this->bodies[0]);
+
+        $this->post($id, $this->manager->selectionPlan(['Beta', 'Gamma'], $catalog)['digest']);
+        $this->controller($catalog)->approve();
+
+        $this->assertSame(['Beta' => 'installed', 'Gamma' => 'skipped'], array_column($this->requests->get($id)['results'], 'outcome', 'plugin'));
+        $this->open($id);
+        $this->controller($catalog)->show();
+        $this->assertStringNotContainsString('Will be skipped', $this->bodies[1]);
+        $this->assertStringContainsString('Already up to date.', $this->bodies[1]);
+    }
+
     public function testAnExpiredRequestCannotBeApproved(): void
     {
         $catalog = ['Beta' => $this->release('Beta', '1.0.0')];

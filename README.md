@@ -106,6 +106,36 @@ checked again on the server against a fresh copy of the directory:
 The result lists what was installed, updated, skipped and failed. Without JavaScript the
 bar is a plain form under the list.
 
+## MCP tools
+
+With [McpServer](https://github.com/carmelosantana/kanboard-mcp-server) 0.7.0 or newer, agents can
+look up plugins and ask for changes. The tools appear on `/mcp/admin` only, for an app
+administrator's token with write access.
+
+| Tool | Actions | What it does |
+|---|---|---|
+| `modmenu_plugins` | `installed`, `directory`, `preview`, `requests` | Lists what is installed, searches the directory, shows what an install or update would do, and reports on requests |
+| `modmenu_request` | `create`, `withdraw` | Files a request for up to 20 listed plugins, or takes your own pending request back |
+
+A request installs nothing. It returns an `approve_url`, and Installed shows a notice. An
+administrator opens the request, checks the plugins, versions, sources and warnings, and chooses
+**Approve and run** or **Decline**. Approval fetches the directory again and runs the same steps as
+**Install or update selected**. If anything in the plan changed, the page asks for another review first.
+
+- Requests expire after 24 hours. At most 10 can wait at once, and the newest 20 finished ones are kept.
+- Only listed plugins with a checksum can be requested. There is no tool for uploads, URLs, sources,
+  or for enabling, disabling or removing plugins.
+- An install needs its requirements installed or in the same request. A conflict has to be resolved
+  in ModMenu first.
+- If another plugin needs a newer ModMenu, request ModMenu on its own first.
+- When a request replaces McpServer or ModMenu, agents must list tools again afterwards.
+- A run that never reports back shows as `unknown` after 15 minutes, with the versions now on disk.
+- Each call that reads the directory fetches every source once, up to 15 seconds each. With four or
+  more slow sources a client may time out.
+
+Approval protects against mistakes and misled agents. It does not protect against a stolen
+administrator token, which can do far more than this through McpServer's other tools.
+
 ## Browsing the directory
 
 Browse opens with **Latest**: a carousel of up to six of the most recently updated

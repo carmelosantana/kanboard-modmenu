@@ -88,8 +88,8 @@
                 <?php foreach (array_diff($request['names'], $selected) as $name): ?>
                     <div class="modmenu-card" data-part="record">
                         <div class="modmenu-card__main">
-                            <div data-part="title"><strong><?= $this->text->e($name) ?></strong> <?= t('Will be skipped') ?></div>
-                            <div class="modmenu-card__status" data-part="meta"><?= $plan['skipped'][$name] ?? $plan['blocked'][$name] ?? '' ?></div>
+                            <div data-part="title"><strong><?= $this->text->e($name) ?></strong> <?= isset($results[$name]) ? ($outcomes[$results[$name]['outcome']] ?? '') : t('Will be skipped') ?></div>
+                            <div class="modmenu-card__status" data-part="meta"><?= isset($results[$name]) ? $this->text->e($results[$name]['message']) : ($plan['skipped'][$name] ?? $plan['blocked'][$name] ?? '') ?></div>
                         </div>
                     </div>
                 <?php endforeach ?>
