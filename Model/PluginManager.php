@@ -1853,66 +1853,22 @@ class PluginManager extends Base
      * pull in a dependency that was not ticked and never touch a conflict.
      * ModMenu updates last. Returns ['installed' => [names], 'updated' => [names],
      * 'skipped' => [name => reason], 'failed' => [name => message]].
+     * With $confirmedDigest (selectionPlan()) a plan that differs is refused before any download.
      */
-    public function applySelected(array $names, array $catalog, ?MutationGuard $guard = null): array
+    public function applySelected(array $names, array $catalog, ?MutationGuard $guard = null, ?string $confirmedDigest = null): array
     {
         if ($names === []) {
             throw new ModMenuException(t('Select at least one plugin.'));
         }
         $this->setCatalog($catalog, $guard ?? $this->guard);
         $this->guard()->assertCanStart();
-
-        $result = ['installed' => [], 'updated' => [], 'skipped' => [], 'failed' => []];
-        $rows = $this->updateRows($catalog);
-        $available = [];
-        foreach ($rows['available'] as $row) {
-            $available[PluginName::key($row['plugin'])] = $row;
-        }
-        $blocked = [];
-        foreach ($rows['blocked'] as $plugin => $reason) {
-            $blocked[PluginName::key((string) $plugin)] = $reason;
-        }
-        $installedStatus = [];
-        foreach ($this->listInstalled() as $p) {
-            $installedStatus[PluginName::key((string) $p['name'])] = $p['status'];
+        if ($confirmedDigest !== null && ! hash_equals($this->selectionPlan($names, $catalog)['digest'], $confirmedDigest)) {
+            throw new ModMenuException(t(self::MIGRATION_PLAN_CHANGED_MESSAGE));
         }
 
-        $seen = [];
-        $updateKeys = [];
-        $installs = [];
-        foreach ($names as $raw) {
-            $name = is_string($raw) ? $raw : '';
-            if (isset($seen[$name])) {
-                continue;
-            }
-            $seen[$name] = true;
-            $key = PluginName::key($name);
-            if ($key === null) {
-                $result['skipped'][$name] = t('Not a plugin name.');
-            } elseif (isset($available[$key]) && $available[$key]['plugin'] === $name) {
-                $updateKeys[$key] = true;
-            } elseif (isset($available[$key])) {
-                $result['skipped'][$name] = t(self::LISTED_AS, $available[$key]['plugin'], $name);
-            } elseif (isset($blocked[$key])) {
-                $result['failed'][$name] = $blocked[$key];
-            } elseif (isset($installedStatus[$key])) {
-                $result['skipped'][$name] = $installedStatus[$key] === 'active'
-                    ? t('Already up to date.')
-                    : t('Enable it first to update it.');
-            } elseif (($entry = self::entryIn($catalog, $name)) === null || empty($entry['download'])) {
-                $result['skipped'][$name] = t('Not in the directory.');
-            } elseif (($listed = $this->listedName($name)) !== $name) {
-                $result['skipped'][$name] = t(self::LISTED_AS, $listed, $name);
-            } else {
-                $installs[$name] = $entry;
-            }
-        }
-
+        [$updates, $installs, $result] = $this->classifySelection($names, $catalog);
         $selfRow = null;
-        foreach ($rows['available'] as $row) {
-            if (! isset($updateKeys[PluginName::key($row['plugin'])])) {
-                continue;
-            }
+        foreach ($updates as $row) {
             if ($row['plugin'] === self::SELF) {
                 $selfRow = $row;
                 continue;
@@ -1964,6 +1920,181 @@ class PluginManager extends Base
             $this->applyUpdateRow($selfRow, $result);
         }
         return $result;
+    }
+
+    /**
+     * Sort ticked names into update rows (ModMenu last), installs [name => catalog entry]
+     * and the result of the names that cannot run. Reads $this->catalog for spellings.
+     */
+    private function classifySelection(array $names, array $catalog): array
+    {
+        $result = ['installed' => [], 'updated' => [], 'skipped' => [], 'failed' => []];
+        $rows = $this->updateRows($catalog);
+        $available = [];
+        foreach ($rows['available'] as $row) {
+            $available[PluginName::key($row['plugin'])] = $row;
+        }
+        $blocked = [];
+        foreach ($rows['blocked'] as $plugin => $reason) {
+            $blocked[PluginName::key((string) $plugin)] = $reason;
+        }
+        $installedStatus = [];
+        foreach ($this->listInstalled() as $p) {
+            $installedStatus[PluginName::key((string) $p['name'])] = $p['status'];
+        }
+
+        $seen = [];
+        $updateKeys = [];
+        $installs = [];
+        foreach ($names as $raw) {
+            $name = is_string($raw) ? $raw : '';
+            if (isset($seen[$name])) {
+                continue;
+            }
+            $seen[$name] = true;
+            $key = PluginName::key($name);
+            if ($key === null) {
+                $result['skipped'][$name] = t('Not a plugin name.');
+            } elseif (isset($available[$key]) && $available[$key]['plugin'] === $name) {
+                $updateKeys[$key] = true;
+            } elseif (isset($available[$key])) {
+                $result['skipped'][$name] = t(self::LISTED_AS, $available[$key]['plugin'], $name);
+            } elseif (isset($blocked[$key])) {
+                $result['failed'][$name] = $blocked[$key];
+            } elseif (isset($installedStatus[$key])) {
+                $result['skipped'][$name] = $installedStatus[$key] === 'active'
+                    ? t('Already up to date.')
+                    : t('Enable it first to update it.');
+            } elseif (($entry = self::entryIn($catalog, $name)) === null || empty($entry['download'])) {
+                $result['skipped'][$name] = t('Not in the directory.');
+            } elseif (($listed = $this->listedName($name)) !== $name) {
+                $result['skipped'][$name] = t(self::LISTED_AS, $listed, $name);
+            } else {
+                $installs[$name] = $entry;
+            }
+        }
+
+        $updates = array_values(array_filter(
+            $rows['available'],
+            static fn (array $row) => isset($updateKeys[PluginName::key($row['plugin'])])
+        ));
+        return [$updates, $installs, $result];
+    }
+
+    /**
+     * What applySelected() would do with $names, without downloading or changing anything.
+     * 'rows' run in this order; 'skipped' and 'blocked' map names to reasons; 'needs' maps a
+     * plugin to the steps the selection leaves out; 'conflicts' maps an install to the plugins
+     * it clashes with. 'runnable' means nothing in the plan would be refused, 'ready' that
+     * every name is in it too. 'digest' identifies the rows, their downloads and their sources.
+     */
+    public function selectionPlan(array $names, array $catalog): array
+    {
+        $saved = $this->catalog;
+        $this->catalog = $catalog;
+        try {
+            [$updates, $installs, $result] = $this->classifySelection($names, $catalog);
+            $rows = [];
+            foreach ($updates as $row) {
+                $rows[$row['plugin']] = ['plugin' => $row['plugin'], 'action' => 'update', 'from' => $row['from'], 'to' => $row['to']];
+            }
+            foreach ($installs as $name => $entry) {
+                $rows[$name] = ['plugin' => (string) $name, 'action' => 'install', 'from' => null, 'to' => (string) ($entry['version'] ?? '')];
+            }
+            if (isset($rows[self::SELF])) {
+                $rows = array_diff_key($rows, [self::SELF => true]) + [self::SELF => $rows[self::SELF]];
+            }
+
+            // The folders as they will be once the selection has run. ModMenu goes last, so nothing can count on its new version.
+            $after = $this->installedMap();
+            foreach ($rows as $name => &$row) {
+                $entry = self::entryIn($catalog, (string) $name) ?? [];
+                $row += [
+                    'download' => (string) ($entry['download'] ?? ''),
+                    'sha256' => is_string($entry['sha256'] ?? null) ? strtolower($entry['sha256']) : '',
+                    'source_id' => $entry['source_id'] ?? null,
+                    'source_url' => $entry['source_url'] ?? null,
+                    'private' => ! empty($entry['private']),
+                ];
+                if ($name !== self::SELF) {
+                    $after[$name] = [
+                        'version' => $row['to'],
+                        'status' => 'active',
+                        'replaces' => self::normalizeReplaces($entry['replaces'] ?? []),
+                        'deprecated' => self::normalizeDeprecated($entry['deprecated'] ?? null),
+                    ];
+                }
+            }
+            unset($row);
+
+            $doc = $this->privateState()->read();
+            $blocked = $result['failed'];
+            $needs = [];
+            $conflicts = [];
+            foreach ($rows as $name => $row) {
+                $name = (string) $name;
+                $entry = self::entryIn($catalog, $name) ?? [];
+                try {
+                    $this->installPreflight($name, $doc);
+                } catch (ModMenuException $e) {
+                    $blocked[$name] = $e->getMessage();
+                    continue;
+                }
+                $check = $this->forwardCheck($entry['requires'] ?? [], $catalog, $after, self::privateSourceOf($entry));
+                if ($name !== self::SELF && self::planUpdatesModMenu($check['plan'])) {
+                    $blocked[$name] = e(self::DEPENDENCY_SELF_UPDATE_MESSAGE);
+                } elseif (! $check['satisfied']) {
+                    $needs[$name] = array_map(static fn (array $step) => [
+                        'plugin' => (string) $step['plugin'],
+                        'action' => (string) $step['action'],
+                        'min_version' => $step['min_version'] ?? null,
+                    ], $check['plan']);
+                }
+                if ($row['action'] === 'install') {
+                    $clashes = $this->selectionConflicts($name, $rows, $catalog);
+                    if ($clashes !== []) {
+                        $conflicts[$name] = $clashes;
+                    }
+                }
+            }
+            $runnable = $rows !== [] && $blocked === [] && $conflicts === [] && array_intersect_key($needs, $installs) === [];
+
+            $digest = $rows;
+            ksort($digest, SORT_STRING);
+            return [
+                'rows' => array_values($rows),
+                'skipped' => $result['skipped'],
+                'blocked' => $blocked,
+                'needs' => $needs,
+                'conflicts' => $conflicts,
+                'updates_modmenu' => isset($rows[self::SELF]),
+                'runnable' => $runnable,
+                'ready' => $runnable && $result['skipped'] === [],
+                'digest' => hash('sha256', json_encode(array_values($digest), JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE)),
+            ];
+        } finally {
+            $this->catalog = $saved;
+        }
+    }
+
+    /** Active plugins and other selected plugins that the install $name conflicts with, declared on either side. */
+    private function selectionConflicts(string $name, array $rows, array $catalog): array
+    {
+        $declares = static function (string $plugin) use ($catalog): array {
+            $entry = self::entryIn($catalog, $plugin) ?? [];
+            return array_merge(self::normalizeConflicts($entry['conflicts'] ?? []), self::normalizeReplaces($entry['replaces'] ?? []));
+        };
+        $mine = $declares($name);
+        $clashes = $this->activeConflicts($name, $mine);
+        foreach (array_keys($rows) as $other) {
+            $other = (string) $other;
+            if ($other !== $name && (in_array($other, $mine, true) || in_array($name, $declares($other), true))) {
+                $clashes[] = $other;
+            }
+        }
+        $clashes = array_values(array_unique($clashes));
+        sort($clashes);
+        return $clashes;
     }
 
     private function applyUpdateRow(array $row, array &$result): void
