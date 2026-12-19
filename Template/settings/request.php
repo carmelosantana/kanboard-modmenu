@@ -62,6 +62,7 @@
                             </div>
                             <div class="modmenu-card__status" data-part="meta">
                                 <?= t('From %s', $row['source']) ?> · <span title="<?= $this->text->e($row['sha256']) ?>"><?= t('SHA-256 %s…', substr($row['sha256'], 0, 12)) ?></span>
+                                <?php if (isset($hosts[$name])): ?> · <?= t('Downloads from %s', $hosts[$name]) ?><?php endif ?>
                             </div>
                             <?php if ($result !== null && $result['message'] !== ''): ?><p><?= $this->text->e($result['message']) ?></p><?php endif ?>
                             <?php if ($blocked !== '' || $conflicts !== [] || $needs !== [] || ($pending && in_array($name, ['McpServer', $self_name], true))): ?>

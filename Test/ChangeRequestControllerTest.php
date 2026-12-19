@@ -248,6 +248,20 @@ class ChangeRequestControllerTest extends Base
         $this->assertStringNotContainsString('<script>who', $this->bodies[0]);
     }
 
+    /** Catches: a listing on a trusted site whose archive comes from somewhere else, approved unseen. */
+    public function testThePageNamesTheHostTheArchiveComesFrom(): void
+    {
+        $catalog = ['Beta' => ['download' => 'https://Files.Elsewhere.example/Beta-1.0.0.zip?token=abc'] + $this->release('Beta', '1.0.0')];
+        $plan = $this->manager->selectionPlan(['Beta'], $catalog);
+        $request = $this->requests->create(['Beta'], McpTools::displayRows($plan['rows']), $plan['digest'], 9, 'agent.one');
+        $this->open($request['id']);
+
+        $this->controller($catalog)->show();
+
+        $this->assertStringContainsString('Downloads from files.elsewhere.example', $this->bodies[0]);
+        $this->assertStringNotContainsString('token=abc', $this->bodies[0]);
+    }
+
     public function testApproveRunsThePlanAndStoresTheResult(): void
     {
         $catalog = ['Beta' => $this->release('Beta', '1.0.0')];

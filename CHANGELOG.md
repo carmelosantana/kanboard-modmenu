@@ -10,7 +10,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Added
 
 - Agents can browse plugins, preview installs and updates, and ask for them over MCP. This needs McpServer 0.7.0 or newer and an administrator's token on `/mcp/admin`. ModMenu works as before without McpServer.
-- Nothing is installed over MCP. An administrator reviews each request on a new page in ModMenu and approves or declines it. Installed shows a notice while requests are waiting.
+- Nothing is installed over MCP. An administrator reviews each request on a new page in ModMenu, which names the version, checksum and download host, and approves or declines it. Installed shows a notice while requests are waiting.
 - A request expires after 24 hours. If a version, checksum or source changes after it was made, the page shows the new plan and asks for another review.
 
 ### Changed

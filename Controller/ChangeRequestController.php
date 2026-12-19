@@ -43,6 +43,10 @@ class ChangeRequestController extends BaseController
             'request' => $request,
             'rows' => $plan === null ? $request['rows'] : McpTools::displayRows($plan['rows']),
             'plan' => $plan,
+            'hosts' => array_map(
+                static fn ($url): string => strtolower((string) (parse_url((string) $url, PHP_URL_HOST) ?: '?')),
+                array_column($plan['rows'] ?? [], 'download', 'plugin')
+            ),
             'changed' => $plan !== null && ! hash_equals($request['digest'], $plan['digest']),
             'problem' => $review['problem'] ?? '',
             'self_name' => PluginManager::SELF,
