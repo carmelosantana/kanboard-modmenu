@@ -3,6 +3,7 @@
 
 <div class="modmenu-settings" data-slot="settings-page" data-layout="split">
     <div data-slot="settings-intro">
+        <?= $this->render('ModMenu:settings/pending_requests', ['requests' => $pending_requests ?? []]) ?>
         <?php if (! $is_configured): ?>
             <?= $this->render('ModMenu:settings/not_configured', ['reason' => $not_configured_reason]) ?>
         <?php endif ?>
