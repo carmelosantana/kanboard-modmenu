@@ -176,6 +176,28 @@ class PrivateSourcesFlowTest extends Base
 
     // ── add and remove ─────────────────────────────────────────────────────
 
+    public function testRegistryFlowInstallsAndUpdatesBoundRelease(): void
+    {
+        $base = 'https://registry.example/registry/v1/sites/'.str_repeat('a',32);
+        $url = $base.'/plugins.json';
+        foreach (['1.0.0'=>'install','1.1.0'=>'update'] as $version=>$action) {
+            $zip = $this->zip('Secret',$version);
+            $download = $base.'/releases/'.md5($version).'/zip';
+            $this->routes[$url] = $this->listingRoute([['name'=>'Secret','version'=>$version,'sha256'=>hash_file('sha256',$zip),'download'=>$download]]);
+            $this->routes[$download] = static function ($write) use ($zip) {
+                $write(null,file_get_contents($zip));
+                return [200,null];
+            };
+            if ($action==='install') {
+                $this->call('addPrivateSource',['url'=>$url,'token_ref'=>self::REF]);
+                $this->assertSame([['success','Private source added.']],$this->flashes);
+            }
+            $this->call($action,['name'=>'Secret']);
+            $this->assertFileExists($this->active.'/Secret/plugin.json',json_encode($this->flashes));
+            $this->assertSame($version,json_decode(file_get_contents($this->active.'/Secret/plugin.json'),true)['version']);
+        }
+    }
+
     public function testAddPrivateSourceRecordsSourceAndSeenNames(): void
     {
         $this->privatePlugin('Secret', '1.0.0');

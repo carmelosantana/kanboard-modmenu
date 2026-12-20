@@ -571,3 +571,13 @@ See [`CHANGELOG.md`](CHANGELOG.md) for what shipped in each release.
 ## License
 
 MIT — see [LICENSE](LICENSE) for full text.
+
+### Connect a ModMenu registry
+
+Use Settings → ModMenu → Sources → Private sources. Enter the full HTTPS site feed ending in
+`/registry/v1/sites/<site-id>/plugins.json` and the Vault Server reference to that site's token.
+Keep the token separate from GitHub credentials. Review overlapping plugins and explicitly adopt
+the desired source. If the registry mirrors the default feed, remove the mirrored source after
+checking coverage. Use the plugin name on the source card to switch channels or inspect history.
+Replace a rotated token in Vault. To disconnect, remove the source and revoke that site at the
+registry. Removing the source preserves bindings until you unbind them.

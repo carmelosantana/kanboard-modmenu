@@ -84,12 +84,6 @@ class PrivateFetcher extends Base
     public function fetchDirectory(array $source): array
     {
         if (RegistryUrl::source($source['url']??'')) return $this->registry($source);
-        if ($registry = RegistryUrl::source($source['url']??'')) {
-            if (!RegistryUrl::accepts($registry,$downloadUrl) || $source['id']!==$registry['id']) throw new ModMenuException(e(self::OTHER_ACCOUNT));
-            $client = $this->container['modMenuArchiveDownloader'] ?? new ArchiveDownloader();
-            return $this->boundary(self::RELEASE_FAILED,fn()=> $this->withToken($source['token_ref'],self::RELEASE_FAILED,
-                fn(#[\SensitiveParameter] array $auth)=>$client->registryDownload($downloadUrl,$auth)));
-        }
         $parsed = $this->parsedSource($source);
         $downloader = $this->container['modMenuDirectoryDownloader'] ?? new ArchiveDownloader();
 
@@ -119,6 +113,12 @@ class PrivateFetcher extends Base
      */
     public function downloadRelease(array $source, string $downloadUrl): string
     {
+        if ($registry = RegistryUrl::source($source['url']??'')) {
+            if (!RegistryUrl::accepts($registry,$downloadUrl) || $source['id']!==$registry['id']) throw new ModMenuException(e(self::OTHER_ACCOUNT));
+            $client = $this->container['modMenuArchiveDownloader'] ?? new ArchiveDownloader();
+            return $this->boundary(self::RELEASE_FAILED,fn()=> $this->withToken($source['token_ref'],self::RELEASE_FAILED,
+                fn(#[\SensitiveParameter] array $auth)=>$client->registryDownload($downloadUrl,$auth)));
+        }
         $parsed = $this->parsedSource($source);
         $download = GithubUrl::download($downloadUrl);
         if ($download === null || $download['owner'] !== $parsed['owner']) {
