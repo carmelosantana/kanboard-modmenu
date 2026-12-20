@@ -4,6 +4,11 @@ namespace Kanboard\Plugin\ModMenu\Model;
 
 final class RegistryUrl
 {
+    public static function accepts(array $source, mixed $url): bool
+    {
+        return is_string($url) && preg_match('~^'.preg_quote($source['base'],'~').'/releases/[0-9a-f]{32}/zip$~D',$url) === 1;
+    }
+
     public static function source(string $url): ?array
     {
         $endpoint = SourceUrl::canonical($url);

@@ -229,7 +229,7 @@ class DirectoryClient extends Base
                 }
 
                 if ($id !== null) {
-                    $problem = self::privateEntryProblem($entry, $owner);
+                    $problem = self::privateEntryProblem($entry, $owner, RegistryUrl::source($url));
                     if ($problem !== null) {
                         $errors[] = ['url' => $url, 'message' => e($problem, $name)];
                         $candidates[$key][] = ['entry' => null, 'name' => $name, 'id' => $id];
@@ -276,13 +276,16 @@ class DirectoryClient extends Base
     }
 
     /** The error format for a private entry that cannot be offered, or null. */
-    private static function privateEntryProblem(array $entry, ?string $owner): ?string
+    private static function privateEntryProblem(array $entry, ?string $owner, ?array $registry): ?string
     {
         $sha256 = $entry['sha256'] ?? null;
         if (! is_string($sha256) || preg_match('/\A[0-9a-f]{64}\z/i', $sha256) !== 1) {
             return 'Skipped %s: a private plugin needs a valid sha256 checksum';
         }
 
+        if ($registry !== null) {
+            return RegistryUrl::accepts($registry,$entry['download']??null) ? null : 'Skipped %s: invalid registry release path';
+        }
         $download = is_string($entry['download'] ?? null) ? GithubUrl::download($entry['download']) : null;
         if ($download === null || $owner === null || $download['owner'] !== $owner) {
             return "Skipped %s: its download is not a release in this source's GitHub account";

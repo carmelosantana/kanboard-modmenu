@@ -86,6 +86,26 @@ class ArchiveDownloader
         );
     }
 
+    public function registryDownload(string $url, #[\SensitiveParameter] array $auth): string
+    {
+        return $this->downloadToTemp($url,PluginArchive::MAX_ARCHIVE_BYTES,
+            t('Archive too large.'),t('Registry download failed.'),120000,10000,[],$auth,false);
+    }
+
+    public function registryRequest(string $url, #[\SensitiveParameter] array $auth, ?string $channel=null): array
+    {
+        $file = $this->downloadToTemp($url,self::MAX_DIRECTORY_BYTES,t('Registry response too large.'),
+            t('Registry request failed.'),15000,5000,['Accept: application/json','Content-Type: application/json'],
+            $auth,false,$channel===null ? null : json_encode(['channel'=>$channel]));
+        try {
+            $rows = json_decode(file_get_contents($file),false,64,JSON_THROW_ON_ERROR);
+            if (!is_array($rows)) throw new ModMenuException(t('Invalid registry data.'));
+            return json_decode(file_get_contents($file),true,64,JSON_THROW_ON_ERROR);
+        } finally {
+            @unlink($file);
+        }
+    }
+
     public function fetchJson(string $url): array
     {
         return $this->fetchJsonWith($url, [], self::MAX_DIRECTORY_BYTES, true, ['Accept: application/json']);
@@ -146,7 +166,8 @@ class ArchiveDownloader
         int $connectTimeout,
         array $headers = [],
         #[\SensitiveParameter] array $firstHopHeaders = [],
-        bool $followRedirects = true
+        bool $followRedirects = true,
+        ?string $put = null
     ): string {
         $this->lastStatus = 0;
         $this->lastHop = 0;
@@ -220,7 +241,7 @@ class ArchiveDownloader
                 }
                 // A redirect never carries the first hop's headers, even back to the same host.
                 $hopHeaders = $redirects === 0 ? array_merge($headers, $firstHopHeaders) : $headers;
-                [$status, $location] = $transport($url, $address, $header, $write, $hopHeaders, $timeLeft, min($connectTimeout, $timeLeft));
+                [$status, $location] = $transport($url, $address, $header, $write, $hopHeaders, $timeLeft, min($connectTimeout, $timeLeft), $put);
                 unset($hopHeaders);
                 $this->lastStatus = (int) $status;
                 $this->lastHop = $redirects;
@@ -317,7 +338,8 @@ class ArchiveDownloader
         callable $write,
         #[\SensitiveParameter] array $headers,
         int $timeout,
-        int $connectTimeout
+        int $connectTimeout,
+        ?string $put = null
     ): array {
         $curl = curl_init($url);
         if ($curl === false) {
@@ -325,6 +347,9 @@ class ArchiveDownloader
         }
 
         try {
+            if ($put !== null && !curl_setopt_array($curl,[CURLOPT_CUSTOMREQUEST=>'PUT',CURLOPT_POSTFIELDS=>$put])) {
+                return [0,null];
+            }
             if (! curl_setopt_array($curl, self::curlOptions($url, $address, $header, $write, $headers, $timeout, $connectTimeout))
                 || curl_exec($curl) === false) {
                 return [0, null];
