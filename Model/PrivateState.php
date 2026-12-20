@@ -473,7 +473,7 @@ class PrivateState extends Base
             return false;
         }
 
-        $source = GithubUrl::source($url);
+        $source = GithubUrl::source($url) ?? RegistryUrl::source($url);
 
         return $source !== null && $source['id'] === $id;
     }

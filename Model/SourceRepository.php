@@ -149,7 +149,7 @@ class SourceRepository extends Base
      */
     public function addPrivateSource(string $url, string $tokenRef, array $listedKeys): void
     {
-        $source = GithubUrl::source(trim($url));
+        $source = GithubUrl::source(trim($url)) ?? RegistryUrl::source(trim($url));
 
         if ($source === null) {
             throw new ModMenuException(t(self::NOT_A_PRIVATE_URL));
