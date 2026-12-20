@@ -178,12 +178,25 @@ class PrivateSourcesFlowTest extends Base
 
     public function testRegistryFlowInstallsAndUpdatesBoundRelease(): void
     {
+        // A packaged run supplies the actual feed and archive fetched from the disposable registry.
+        $fixture = getenv('REGISTRY_FIXTURES');
         $base = 'https://registry.example/registry/v1/sites/'.str_repeat('a',32);
+        if ($fixture) {
+            $first = json_decode(file_get_contents("$fixture/1.0.0.json"),true,flags:JSON_THROW_ON_ERROR);
+            $base = dirname($first[0]['download'],3);
+        }
         $url = $base.'/plugins.json';
         foreach (['1.0.0'=>'install','1.1.0'=>'update'] as $version=>$action) {
             $zip = $this->zip('Secret',$version);
             $download = $base.'/releases/'.md5($version).'/zip';
             $this->routes[$url] = $this->listingRoute([['name'=>'Secret','version'=>$version,'sha256'=>hash_file('sha256',$zip),'download'=>$download]]);
+            if ($fixture) {
+                $feed = json_decode(file_get_contents("$fixture/$version.json"),true,flags:JSON_THROW_ON_ERROR);
+                $this->assertSame($version,$feed[0]['version']);
+                $zip = "$fixture/$version.zip";
+                $download = $feed[0]['download'];
+                $this->routes[$url] = $this->listingRoute($feed);
+            }
             $this->routes[$download] = static function ($write) use ($zip) {
                 $write(null,file_get_contents($zip));
                 return [200,null];
