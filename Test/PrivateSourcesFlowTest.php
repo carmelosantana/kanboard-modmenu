@@ -139,8 +139,9 @@ class PrivateSourcesFlowTest extends Base
         $this->container['flash'] = $flash;
 
         $response = $this->getMockBuilder(\Kanboard\Core\Http\Response::class)
-            ->setConstructorArgs([$this->container])->onlyMethods(['redirect', 'html'])->getMock();
+            ->setConstructorArgs([$this->container])->onlyMethods(['redirect', 'html', 'binary'])->getMock();
         $response->method('redirect')->willReturnCallback(function ($url) { $this->redirects[] = $url; });
+        $response->method('binary')->willReturnCallback(function ($body) { $this->bodies[] = $body; });
         $response->method('html')->willReturnCallback(function ($body) { $this->bodies[] = $body; });
         $this->container['response'] = $response;
         $this->root = sys_get_temp_dir().'/modmenu-private-flow-'.bin2hex(random_bytes(6));
@@ -202,6 +203,8 @@ class PrivateSourcesFlowTest extends Base
                 return [200,null];
             };
             if ($action==='install') {
+                $prior = ['name'=>'Secret','version'=>$version,'sha256'=>hash_file('sha256',$zip),'download'=>$download];
+                $bytes = file_get_contents($zip);
                 $this->call('addPrivateSource',['url'=>$url,'token_ref'=>self::REF]);
                 $this->assertSame([['success','Private source added.']],$this->flashes);
             }
@@ -209,6 +212,19 @@ class PrivateSourcesFlowTest extends Base
             $this->assertFileExists($this->active.'/Secret/plugin.json',json_encode($this->flashes));
             $this->assertSame($version,json_decode(file_get_contents($this->active.'/Secret/plugin.json'),true)['version']);
         }
+        $this->routes[$base.'/plugins/Secret/versions'] = $this->listingRoute([$prior]);
+        $request = ['source_id'=>\Kanboard\Plugin\ModMenu\Model\RegistryUrl::source($url)['id'],
+            'name'=>'Secret','digest'=>$prior['sha256']];
+        $this->call('registry',$request);
+        $this->assertTrue(end($this->bodies)===$bytes,'Return the exact historical ZIP');
+        $this->assertSame('1.1.0',$this->version('Secret'));
+        $this->routes[$prior['download']] = static function ($write) {
+            $write(null,'damaged');
+            return [200,null];
+        };
+        $this->call('registry',$request);
+        $this->assertCount(1,$this->bodies);
+        $this->assertSame('failure',end($this->flashes)[0]);
     }
 
     public function testAddPrivateSourceRecordsSourceAndSeenNames(): void
