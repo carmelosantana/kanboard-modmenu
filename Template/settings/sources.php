@@ -47,7 +47,7 @@
     <section data-slot="settings-section" data-own-actions>
         <header><h3><?= t('Private sources') ?></h3></header>
         <div data-part="body">
-            <p><?= t('A private source is a plugins.json in a private GitHub repository. ModMenu reads its GitHub token from Vault for each request; the token is never stored by ModMenu. Any plugin running on this server could ask Vault for the same token, so use a read-only fine-grained token limited to the directory and plugin repositories.') ?></p>
+            <p><?= t('Add a site feed from your registry or a private GitHub directory. Use the site token for a registry. For GitHub, use a separate token. ModMenu reads its GitHub token from Vault for each request; the token is never stored by ModMenu. Any plugin running on this server could ask Vault for the same token, so use a read-only fine-grained token limited to the directory and plugin repositories.') ?></p>
 
             <?php $vaultWording = ['shared' => t('shared with Server'), 'not_shared' => t('not shared with Server'), 'vault_off' => t('Vault off')] ?>
             <div class="modmenu-sources" data-slot="record-list">
@@ -63,6 +63,16 @@
                                 <span class="modmenu-vault modmenu-vault--<?= $this->text->e($src['vault']) ?>"><?= $vaultWording[$src['vault']] ?? t('Vault off') ?></span>
                             </div>
 
+                            <?php if (empty($frozen) && \Kanboard\Plugin\ModMenu\Model\RegistryUrl::source($src['url'])): ?>
+                                <form method="post" action="<?= $this->url->href('ModMenuController','registry',['plugin'=>'ModMenu']) ?>">
+                                    <?= $this->form->csrf() ?>
+                                    <input type="hidden" name="source_id" value="<?= $this->text->e($src['id']) ?>">
+                                    <label>Plugin name <input name="name" required></label>
+                                    <button name="channel" value="stable">Stable only</button>
+                                    <button name="channel" value="dev">Include dev</button>
+                                    <button name="channel" value="">Release history</button>
+                                </form>
+                            <?php endif ?>
                             <?php if (! empty($src['bound'])): ?>
                                 <p><?= t('Bound plugins (they update only from this source):') ?></p>
                                 <ul>
@@ -129,14 +139,14 @@
                             <?= $this->form->csrf() ?>
                             <div data-slot="setting" data-width="lg">
                                 <?= $this->form->label(t('Private directory URL'), 'private_url') ?>
-                                <p class="form-help" data-part="desc" id="modmenu-private-url-desc"><?= t('Enter the raw.githubusercontent.com URL of the private plugins.json file.') ?></p>
+                                <p class="form-help" data-part="desc" id="modmenu-private-url-desc"><?= t('Enter the registry site feed or raw.githubusercontent.com URL ending in plugins.json.') ?></p>
                                 <div data-part="control">
                                     <input type="text" name="url" id="form-private_url" placeholder="https://raw.githubusercontent.com/owner/repo/main/plugins.json" aria-describedby="modmenu-private-url-desc">
                                 </div>
                             </div>
                             <div data-slot="setting" data-width="lg">
                                 <?= $this->form->label(t('Vault reference'), 'token_ref') ?>
-                                <p class="form-help" data-part="desc" id="modmenu-token-ref-desc"><?= t('Use the vault:// reference to the GitHub token shared with Server.') ?></p>
+                                <p class="form-help" data-part="desc" id="modmenu-token-ref-desc"><?= t('Use the vault:// reference to the site or GitHub token shared with Server.') ?></p>
                                 <div data-part="control">
                                     <?= $this->form->text('token_ref', [], [], ['placeholder="vault://…"', 'aria-describedby="modmenu-token-ref-desc"']) ?>
                                 </div>

@@ -65,6 +65,7 @@ class Plugin extends Base
         $this->route->addRoute('config/modmenu/source/add', 'ModMenuController', 'addSource', 'ModMenu');
         $this->route->addRoute('config/modmenu/source/remove', 'ModMenuController', 'removeSource', 'ModMenu');
         $this->route->addRoute('config/modmenu/source/remove/confirm', 'ModMenuController', 'confirmRemoveSource', 'ModMenu');
+        $this->route->addRoute('config/modmenu/registry', 'ModMenuController', 'registry', 'ModMenu');
         $this->route->addRoute('config/modmenu/source/private/add', 'ModMenuController', 'addPrivateSource', 'ModMenu');
         $this->route->addRoute('config/modmenu/source/private/remove', 'ModMenuController', 'removePrivateSource', 'ModMenu');
         $this->route->addRoute('config/modmenu/private/adopt', 'ModMenuController', 'adopt', 'ModMenu');
@@ -151,7 +152,7 @@ class Plugin extends Base
 
     public function getPluginVersion(): string
     {
-        return '1.12.0';
+        return '1.13.0';
     }
 
     public function getCompatibleVersion(): string

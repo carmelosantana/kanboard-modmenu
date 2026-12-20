@@ -83,6 +83,7 @@ class PrivateFetcher extends Base
      */
     public function fetchDirectory(array $source): array
     {
+        if (RegistryUrl::source($source['url']??'')) return $this->registry($source);
         $parsed = $this->parsedSource($source);
         $downloader = $this->container['modMenuDirectoryDownloader'] ?? new ArchiveDownloader();
 
@@ -112,6 +113,12 @@ class PrivateFetcher extends Base
      */
     public function downloadRelease(array $source, string $downloadUrl): string
     {
+        if ($registry = RegistryUrl::source($source['url']??'')) {
+            if (!RegistryUrl::accepts($registry,$downloadUrl) || $source['id']!==$registry['id']) throw new ModMenuException(e(self::OTHER_ACCOUNT));
+            $client = $this->container['modMenuArchiveDownloader'] ?? new ArchiveDownloader();
+            return $this->boundary(self::RELEASE_FAILED,fn()=> $this->withToken($source['token_ref'],self::RELEASE_FAILED,
+                fn(#[\SensitiveParameter] array $auth)=>$client->registryDownload($downloadUrl,$auth)));
+        }
         $parsed = $this->parsedSource($source);
         $download = GithubUrl::download($downloadUrl);
         if ($download === null || $download['owner'] !== $parsed['owner']) {
@@ -150,6 +157,17 @@ class PrivateFetcher extends Base
     private const VAULT_OFF_REASONS = ['server_off', 'server_key_unavailable'];
 
     /** Whether Vault shares the token: 'shared', 'not_shared' or 'vault_off'. Never throws. */
+    public function registry(array $source, ?string $name=null, ?string $channel=null): array
+    {
+        $parsed = RegistryUrl::source($source['url']);
+        if (!$parsed || $parsed['id']!==$source['id'] || ($name!==null && PluginName::key($name)===null)
+            || ($channel!==null && !in_array($channel,['stable','dev'],true))) throw new ModMenuException(e(self::FALLBACK));
+        $url = $name===null ? $parsed['endpoint'] : $parsed['base'].($channel===null ? "/plugins/$name/versions" : "/channels/$name");
+        $client = $this->container['modMenuDirectoryDownloader'] ?? new ArchiveDownloader();
+        return $this->boundary(self::FALLBACK,fn()=> $this->withToken($source['token_ref'],self::FALLBACK,
+            fn(#[\SensitiveParameter] array $auth)=>$client->registryRequest($url,$auth,$channel)));
+    }
+
     public function describe(string $ref): string
     {
         try {

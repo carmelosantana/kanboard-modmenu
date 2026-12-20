@@ -445,15 +445,23 @@ served by the `download` URL.
 
 ## Private sources
 
-A private source is a `plugins.json` in a private GitHub repository. Its plugins show
+A private source is a registry site feed or a private GitHub directory. Its plugins show
 up in Browse with a **Private** tag and install, update and resolve dependencies like any
-other plugin. ModMenu reads the GitHub token from the [Vault](https://github.com/carmelosantana/kanboard-vault)
+other plugin. ModMenu reads the site or GitHub token from the [Vault](https://github.com/carmelosantana/kanboard-vault)
 plugin for each request that needs it. The token is never stored in Kanboard's settings,
 and ModMenu never logs it, shows it or puts it in an error message.
 
 With no private source configured, ModMenu works exactly as before.
 
-### Setting one up
+### Connect a registry site
+
+1. Sign in at the registry's `/registry/account` page. Create a named site, save its one-time token and assign the offers or manual grants you want this server to use. Site limits apply to assigned sites. One feed combines all eligible repositories.
+2. Install a compatible Vault with Server sharing enabled. Store the token in a Vault entry and share only that field with the `ModMenu` consumer. Allow enough reads for listing, history and downloads. The client needs no merchant keys or payment plugin.
+3. In **Settings → ModMenu → Sources**, add the site's HTTPS URL ending in `/registry/v1/sites/<site>/plugins.json` and the Vault reference. Use the same hostname and path as the registry provides. The feed and ZIP requests must reach that origin directly. Resolve overlapping sources before installing.
+4. Browse, install and update as a site administrator. Stable is the default. On the source card, enter a plugin name and choose **Include dev**, **Stable only** or **Release history**. Downloading an older archive leaves the installed copy unchanged.
+5. To rotate a site token, replace it in the registry account and update the Vault entry. To retire a site, disconnect it at the registry to invalidate its credential and free its assignments. Removing a local source alone does not revoke the token. Losing eligibility leaves existing installations in place.
+
+### Set up a private GitHub directory
 
 1. **Create the private directory.** Make a private GitHub repository holding a
    `plugins.json` in the [usual format](#pluginsjson-field-reference):
@@ -571,3 +579,13 @@ See [`CHANGELOG.md`](CHANGELOG.md) for what shipped in each release.
 ## License
 
 MIT — see [LICENSE](LICENSE) for full text.
+
+### Connect a ModMenu registry
+
+Use Settings → ModMenu → Sources → Private sources. Enter the full HTTPS site feed ending in
+`/registry/v1/sites/<site-id>/plugins.json` and the Vault Server reference to that site's token.
+Keep the token separate from GitHub credentials. Review overlapping plugins and explicitly adopt
+the desired source. If the registry mirrors the default feed, remove the mirrored source after
+checking coverage. Use the plugin name on the source card to switch channels or inspect history.
+Replace a rotated token in Vault. To disconnect, remove the source and revoke that site at the
+registry. Removing the source preserves bindings until you unbind them.

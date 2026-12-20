@@ -5,6 +5,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## 1.13.0 — 2026-12-20
+
+### Added
+
+- Connect a ModMenuRegistry site feed with its Vault reference. One feed can include public, team, client and purchased releases.
+- Choose stable or dev releases per plugin. Review history and download an eligible archive without changing the installed version.
+- Verify registry archive checksums and keep requests for private artifacts on the configured site.
+
 ## 1.12.0 — 2026-12-19
 
 ### Added

@@ -417,6 +417,54 @@ class ModMenuController extends BaseController
      * names are recorded with it). The URL and ref are checked before Vault
      * is asked for the token.
      */
+    public function registry()
+    {
+        $this->requireAdmin();
+        $this->checkCSRFForm();
+        if (!$this->recoverBeforeChange()) return;
+        $name = trim($this->postValue('name'));
+        $channel = $this->postValue('channel');
+        $id = $this->postValue('source_id');
+        try {
+            $source = (new SourceRepository($this->container))->getPrivateSources()[$id] ?? null;
+            if (!$source) throw new ModMenuException(t('Registry unavailable'));
+            $rows = $this->privateFetcher()->registry($source,$name,$channel ?: null);
+            $digest = $this->postValue('digest');
+            if (!$channel && $digest !== '') {
+                foreach ($rows as $row) {
+                    if (($row['name']??null) !== $name || isset($row['blocked']) ||
+                        ($row['sha256']??null) !== $digest || !is_string($row['download']??null) ||
+                        !preg_match('/^[a-f0-9]{64}$/D',$digest)) continue;
+                    $file = $this->privateFetcher()->downloadRelease($source,$row['download']);
+                    try {
+                        $bytes = file_get_contents($file);
+                        if ($bytes === false || !hash_equals($digest,hash('sha256',$bytes))) {
+                            throw new ModMenuException(t('Archive checksum mismatch.'));
+                        }
+                        $this->response->withHeader('Cache-Control','private, no-store');
+                        $this->response->withFileDownload($name.'-'.substr($digest,0,12).'.zip');
+                        $this->response->binary($bytes);
+                        return;
+                    } finally {
+                        unlink($file);
+                    }
+                }
+                throw new ModMenuException(t('Release unavailable.'));
+            }
+            if ($channel) {
+                $this->flashSuccess(t('Update channel saved.'));
+            } else {
+                $this->response->html($this->helper->layout->config('ModMenu:settings/history',[
+                    'title'=>t('Release history'),'rows'=>$rows,'name'=>$name,'sourceId'=>$id,
+                ]));
+                return;
+            }
+        } catch (ModMenuException $e) {
+            $this->flashFailure($e->getMessage());
+        }
+        $this->backToSources();
+    }
+
     public function addPrivateSource()
     {
         $this->requireAdmin();
@@ -428,7 +476,7 @@ class ModMenuController extends BaseController
         $ref = trim($this->postValue('token_ref'));
 
         $this->changeSources(function (SourceRepository $repository) use ($url, $ref): void {
-            $source = GithubUrl::source($url);
+            $source = GithubUrl::source($url) ?? \Kanboard\Plugin\ModMenu\Model\RegistryUrl::source($url);
             if ($source === null) {
                 throw new ModMenuException(t(SourceRepository::NOT_A_PRIVATE_URL));
             }

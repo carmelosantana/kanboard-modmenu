@@ -139,8 +139,9 @@ class PrivateSourcesFlowTest extends Base
         $this->container['flash'] = $flash;
 
         $response = $this->getMockBuilder(\Kanboard\Core\Http\Response::class)
-            ->setConstructorArgs([$this->container])->onlyMethods(['redirect', 'html'])->getMock();
+            ->setConstructorArgs([$this->container])->onlyMethods(['redirect', 'html', 'binary'])->getMock();
         $response->method('redirect')->willReturnCallback(function ($url) { $this->redirects[] = $url; });
+        $response->method('binary')->willReturnCallback(function ($body) { $this->bodies[] = $body; });
         $response->method('html')->willReturnCallback(function ($body) { $this->bodies[] = $body; });
         $this->container['response'] = $response;
         $this->root = sys_get_temp_dir().'/modmenu-private-flow-'.bin2hex(random_bytes(6));
@@ -175,6 +176,56 @@ class PrivateSourcesFlowTest extends Base
     }
 
     // ── add and remove ─────────────────────────────────────────────────────
+
+    public function testRegistryFlowInstallsAndUpdatesBoundRelease(): void
+    {
+        // A packaged run supplies the actual feed and archive fetched from the disposable registry.
+        $fixture = getenv('REGISTRY_FIXTURES');
+        $base = 'https://registry.example/registry/v1/sites/'.str_repeat('a',32);
+        if ($fixture) {
+            $first = json_decode(file_get_contents("$fixture/1.0.0.json"),true,flags:JSON_THROW_ON_ERROR);
+            $base = dirname($first[0]['download'],3);
+        }
+        $url = $base.'/plugins.json';
+        foreach (['1.0.0'=>'install','1.1.0'=>'update'] as $version=>$action) {
+            $zip = $this->zip('Secret',$version);
+            $download = $base.'/releases/'.md5($version).'/zip';
+            $this->routes[$url] = $this->listingRoute([['name'=>'Secret','version'=>$version,'sha256'=>hash_file('sha256',$zip),'download'=>$download]]);
+            if ($fixture) {
+                $feed = json_decode(file_get_contents("$fixture/$version.json"),true,flags:JSON_THROW_ON_ERROR);
+                $this->assertSame($version,$feed[0]['version']);
+                $zip = "$fixture/$version.zip";
+                $download = $feed[0]['download'];
+                $this->routes[$url] = $this->listingRoute($feed);
+            }
+            $this->routes[$download] = static function ($write) use ($zip) {
+                $write(null,file_get_contents($zip));
+                return [200,null];
+            };
+            if ($action==='install') {
+                $prior = ['name'=>'Secret','version'=>$version,'sha256'=>hash_file('sha256',$zip),'download'=>$download];
+                $bytes = file_get_contents($zip);
+                $this->call('addPrivateSource',['url'=>$url,'token_ref'=>self::REF]);
+                $this->assertSame([['success','Private source added.']],$this->flashes);
+            }
+            $this->call($action,['name'=>'Secret']);
+            $this->assertFileExists($this->active.'/Secret/plugin.json',json_encode($this->flashes));
+            $this->assertSame($version,json_decode(file_get_contents($this->active.'/Secret/plugin.json'),true)['version']);
+        }
+        $this->routes[$base.'/plugins/Secret/versions'] = $this->listingRoute([$prior]);
+        $request = ['source_id'=>\Kanboard\Plugin\ModMenu\Model\RegistryUrl::source($url)['id'],
+            'name'=>'Secret','digest'=>$prior['sha256']];
+        $this->call('registry',$request);
+        $this->assertTrue(end($this->bodies)===$bytes,'Return the exact historical ZIP');
+        $this->assertSame('1.1.0',$this->version('Secret'));
+        $this->routes[$prior['download']] = static function ($write) {
+            $write(null,'damaged');
+            return [200,null];
+        };
+        $this->call('registry',$request);
+        $this->assertCount(1,$this->bodies);
+        $this->assertSame('failure',end($this->flashes)[0]);
+    }
 
     public function testAddPrivateSourceRecordsSourceAndSeenNames(): void
     {
