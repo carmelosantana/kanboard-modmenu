@@ -3,6 +3,7 @@
 namespace Kanboard\Plugin\ModMenu;
 
 use Kanboard\Core\Plugin\Base;
+use Kanboard\Plugin\ModMenu\Api\AddonProcedure;
 use Kanboard\Plugin\ModMenu\Model\McpTools;
 use Kanboard\Plugin\ModMenu\Model\PluginSwap;
 
@@ -58,6 +59,10 @@ class Plugin extends Base
         $this->hook->on('kit:modules', static fn ($controller, $plugin) =>
             self::isModMenuController($controller, $plugin) ? ['settings'] : []
         );
+
+        if (isset($this->container['api'])) {
+            $this->api->getProcedureHandler()->withObject(new AddonProcedure($this->container));
+        }
 
         $this->route->addRoute('config/modmenu', 'ModMenuController', 'show', 'ModMenu');
         $this->route->addRoute('config/modmenu/directory', 'ModMenuController', 'directory', 'ModMenu');
@@ -152,7 +157,7 @@ class Plugin extends Base
 
     public function getPluginVersion(): string
     {
-        return '1.13.0';
+        return '1.14.0';
     }
 
     public function getCompatibleVersion(): string

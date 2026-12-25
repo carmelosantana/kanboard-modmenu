@@ -136,6 +136,26 @@ administrator opens the request, checks the plugins, versions, sources and warni
 Approval protects against mistakes and misled agents. It does not protect against a stolen
 administrator token, which can do far more than this through McpServer's other tools.
 
+## Add-ons for apps outside Kanboard
+
+`getMyAddons` is a read-only JSON-RPC call. It takes no parameters, answers any personal API token, and lists what the installed plugins offer to an app such as Beige Code:
+
+```json
+[{"id": "artifacts", "api": 1, "scope": "project"}]
+```
+
+It never lists the installed plugins. The shared application token is refused, because it belongs to no account.
+
+A plugin announces an add-on in its `initialize()`. Return an empty list when the signed-in account may not use it.
+
+```php
+$this->hook->on('beige:addons', static fn (): array => [
+    ['id' => 'artifacts', 'api' => 1, 'scope' => 'project'],
+]);
+```
+
+`id` is lowercase letters, digits and dashes. `api` is a whole number that goes up when an older app could no longer use the data. `scope` is `project` or `account`. Anything else is left out.
+
 ## Browsing the directory
 
 Browse opens with **Latest**: a carousel of up to six of the most recently updated

@@ -5,6 +5,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## 1.14.0 — Unreleased
+
+### Added
+
+- Apps outside Kanboard can ask which add-ons the installed plugins offer, with the new JSON-RPC call `getMyAddons`. It answers any personal API token and lists only what that account may use, never the installed plugins.
+- Plugins announce an add-on with the `beige:addons` hook.
+
 ## 1.13.0 — 2026-12-20
 
 ### Added
