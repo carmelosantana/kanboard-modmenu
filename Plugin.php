@@ -61,7 +61,8 @@ class Plugin extends Base
         );
 
         if (isset($this->container['api'])) {
-            $this->api->getProcedureHandler()->withObject(new AddonProcedure($this->container));
+            // A named callback: withObject() would let the API call every method of the class.
+            $this->api->getProcedureHandler()->withCallback('getMyAddons', (new AddonProcedure($this->container))->getMyAddons(...));
         }
 
         $this->route->addRoute('config/modmenu', 'ModMenuController', 'show', 'ModMenu');

@@ -62,6 +62,13 @@ class AddonProcedureTest extends Base
         $this->assertSame([['id' => 'artifacts', 'api' => 1, 'scope' => 'project']], $this->ask());
     }
 
+    public function testNothingElseOfTheClassCanBeCalled(): void
+    {
+        $this->loginAsPlainUser();
+        $this->expectException(\BadFunctionCallException::class);
+        $this->container['api']->getProcedureHandler()->executeProcedure('isValid', ['addon' => []]);
+    }
+
     public function testTheSharedApplicationTokenIsRefused(): void
     {
         $_SESSION = [];
