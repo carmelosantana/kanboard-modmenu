@@ -17,8 +17,8 @@ final class AddonProcedure extends Base
     /** @return list<array{id: string, api: int, scope: string}> */
     public function getMyAddons(): array
     {
-        // The shared application token belongs to no account, so there is nobody to answer for.
-        if (! $this->userSession->isLogged()) {
+        // The shared application token belongs to no account, even when a session is also present.
+        if ($this->api->getUsername() === 'jsonrpc' || ! $this->userSession->isLogged()) {
             throw new AccessDeniedException('This procedure is not available with the API credentials');
         }
 

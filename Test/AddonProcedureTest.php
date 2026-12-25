@@ -3,6 +3,7 @@
 require_once 'tests/units/Base.php';
 
 use JsonRPC\Exception\AccessDeniedException;
+use JsonRPC\Server;
 use Kanboard\Core\Security\Role;
 use Kanboard\Model\UserModel;
 use Kanboard\Plugin\ModMenu\Plugin;
@@ -74,5 +75,21 @@ class AddonProcedureTest extends Base
         $_SESSION = [];
         $this->expectException(AccessDeniedException::class);
         $this->ask();
+    }
+
+    public function testTheSharedApplicationTokenIsRefusedEvenWithASession(): void
+    {
+        $this->loginAsPlainUser();
+        $procedures = $this->container['api']->getProcedureHandler();
+        unset($this->container['api']);
+        $this->container['api'] = new class extends Server {
+            public function getUsername(): string
+            {
+                return 'jsonrpc';
+            }
+        };
+
+        $this->expectException(AccessDeniedException::class);
+        $procedures->executeProcedure('getMyAddons');
     }
 }
